@@ -22,8 +22,6 @@ import healpy as hp
 import warnings
 import matplotlib.patheffects as pe
 from matplotlib.patches import Ellipse
-import datashader as ds
-from datashader import transfer_functions as tf
 
 
 
@@ -607,7 +605,7 @@ class GaiaMagicDuck:
             ax.set_ylim(-1.0, 1.0)
         ax.set_axis_off()
         if title is not None:
-            ax.set_title(title, color='black', fontsize=14)  # TODO adjust font size depending on fig width
+            ax.set_title(title, color='black', fontsize=max(18.0, 14.0 * fig_scale))
 
         if clabel is not None:
             sm = plt.cm.ScalarMappable(cmap=final_cmap, norm=norm)
@@ -626,200 +624,6 @@ class GaiaMagicDuck:
             plt.show()
         if return_fig:
             return fig, ax
-
-
-
-
-
-    def _hammer_trf_ds(self, lon, lat):
-        """
-        Ancillary function,
-        same as _hammer_trf() but for the datashader-based plotsky.
-        DEPRECATED
-        """
-        deno = np.sqrt(1 + np.cos(lat) * np.cos(lon / 2))
-        # Clip to avoid division by zero at the poles of the projection
-        deno = np.maximum(deno, 1e-9)
-        x = (2 * np.cos(lat) * np.sin(lon / 2)) / deno
-        y = (np.sin(lat)) / deno
-        return x, y
-
-
-    def plotsky_ds(self, radec, pmap, redfunc='sum', binscale='linear',
-                           clabel=None, title=None, cmin=None, cmax=None, cmap='turbo',
-                           tofile=None, doecliptic=False, doequat=False, rot=0, grid=False,
-                           raster_width=1200, fig_scale=0.75):
-        """
-        Plots a skymap in Galactic or Ecliptic coordinates using Datashader for high performance.
-        DEPRECATED
-
-        Parameters
-        ----------
-        radec : DataFrame
-            DataFrame with quantized coordinates, e.g., 'qra', 'qdec', and the value to plot.
-        pmap : array
-            Pixel map, i.e. values per ra/dec bin (in principle from the same dataframe), e.g. skymap['counts']
-        redfunc : str, optional
-            Reduce function to be used: 'mean' or 'sum' (see https://datashader.org/api.html#reductions)
-        binscale : str, optional
-            'cbrt' for cube root color scale, 'log' for logarithmic, or 'linear'.
-        clabel : str, optional
-            Label for the colorbar (e.g. 'source counts'). If not provided, no colorbar will be generated.
-        title : str, optional
-            Label for the plot title.
-        cmin, cmax : float, optional
-            Min/max values for the color scale. It will clamp the pmap values before plotting them.
-        cmap : str, optional
-            Matplotlib colormap name. Some recommended ones: 'turbo', 'Greys_r', 'inferno', 'gist_ncar'...
-            (you can add "_r" to reverse the map)
-        tofile : str, optional
-            PNG filename to save the figure instead of showing it.
-        doecliptic : bool, optional
-            True for Ecliptic coordinates, False for Galactic or Equatorial.
-        doequat : bool, optional
-            True for Equatorial coordinates, False for Galactic.
-        rot : float, optional
-            Longitude rotation in degrees.
-        grid : bool
-            Plot the grid (TODO pending to implement, no effect for now)
-        raster_width : int, optional
-            The width of the output raster image in pixels. Too high values for too few datapoints will lead to aliasing.
-        fig_scale : float, optional
-            The figure scale, to get larger (e.g. 2.0) or smaller (e.g. 0.5) plots.
-        """
-
-        # Print some info on the map received:
-        print("Mean of values: ", np.mean(pmap.values))
-        print("Median of values: ", np.median(pmap.values))
-        rse = 0.390152 * ((np.percentile(pmap.values, 90)) - (np.percentile(pmap.values, 10)))
-        print("RSE of values: ", rse)
-        print("Sum of values: ", np.sum(pmap.values))
-        print("Getting coordinates...")
-        
-        # HEALPix-based?
-        if self.skymap_option == 'healpix':
-            # Get NSIDE from the healpix level
-            nside = pow(2,self.hplev)
-            ra, dec = hp.pixelfunc.pix2ang(nside, radec['hpix'], nest=True, lonlat=True)
-            coords = SkyCoord(ra=ra * u.deg,
-                            dec=dec * u.deg,
-                            frame='icrs',
-                            unit=u.deg)
-        else:
-            # RA/DEC based
-            coords = SkyCoord(ra=radec['qra'].values * u.deg,
-                            dec=radec['qdec'].values * u.deg,
-                            frame='icrs')
-        
-        if doecliptic:
-            newcoords = coords.barycentrictrueecliptic
-            lon_shifted = newcoords.lon + rot * u.deg
-            # The negation is important for the conventional sky-map orientation
-            lon = -(lon_shifted.wrap_at(180 * u.deg).radian)
-            lat = newcoords.lat.radian
-        elif doequat:
-            newcoords = coords.icrs
-            ra_shifted = newcoords.ra + rot * u.deg
-            # The negation is important for the conventional sky-map orientation
-            lon = -(ra_shifted.wrap_at(180 * u.deg).radian)
-            lat = newcoords.dec.radian
-        else:
-            newcoords = coords.galactic
-            l_shifted = newcoords.l + rot * u.deg
-            # The negation is important for the conventional sky-map orientation
-            lon = -(l_shifted.wrap_at(180 * u.deg).radian)
-            lat = newcoords.b.radian
-
-        print("Transforming to Hammer projection...")
-        hammer_x, hammer_y = self._hammer_trf_ds(lon, lat)
-
-        # --- DATASHADER PIPELINE ---
-        print("Preparing plot...")
-        # Create a new DataFrame for Datashader with projected coords and values
-        plot_df = pd.DataFrame({
-            'hammer_x': hammer_x,
-            'hammer_y': hammer_y,
-            'value': pmap.values
-        })
-        plot_height = int(raster_width / 1.95)
-        # Define the canvas bounds. Hammer projection is roughly within [-2*sqrt(2), 2*sqrt(2)]
-        # but we use a slightly smaller range based on typical plots.
-        x_range = (-2.05, 2.05)
-        y_range = (-1.05, 1.05)
-        canvas = ds.Canvas(plot_width=raster_width, plot_height=plot_height,
-                        x_range=x_range, y_range=y_range)
-        # canvas.points(), instead of canvas.raster(), which allows to
-        # correctly handle a DataFrame with x, y, and value columns.
-        if redfunc == 'sum':
-            agg = canvas.points(plot_df, x='hammer_x', y='hammer_y', agg=ds.sum('value'))
-        elif redfunc == 'mean':
-            agg = canvas.points(plot_df, x='hammer_x', y='hammer_y', agg=ds.mean('value'))
-        elif redfunc == 'max':
-            agg = canvas.points(plot_df, x='hammer_x', y='hammer_y', agg=ds.max('value'))
-        elif redfunc == 'min':
-            agg = canvas.points(plot_df, x='hammer_x', y='hammer_y', agg=ds.min('value'))
-        elif redfunc == 'mode':
-            agg = canvas.points(plot_df, x='hammer_x', y='hammer_y', agg=ds.mode('value'))
-        # TODO we may add other reduction functions if needed
-
-        # Extract non-NaN values from the aggregated data for auto-ranging
-        valid_agg_data = agg.where(np.isfinite(agg)).values.flatten()
-        valid_agg_data = valid_agg_data[np.isfinite(valid_agg_data)]
-        # Handle auto-ranging for cmin/cmax if not provided
-        how = binscale
-        if cmin is None:
-            if how in ['log', 'cbrt']: # Scales that require positive numbers
-                positive_data = valid_agg_data[valid_agg_data > 0]
-                cmin = positive_data.min() if len(positive_data) > 0 else 1  # TODO maybe better e.g. 1e-6? To be tested
-            else:
-                cmin = valid_agg_data.min() if len(valid_agg_data) > 0 else 0
-        if cmax is None:
-            cmax = valid_agg_data.max() if len(valid_agg_data) > 0 else cmin
-        # Generate the shaded plot
-        final_cmap = plt.get_cmap(cmap)
-        if how == 'cbrt':  # span not supported in cbrt (yet)
-            img = tf.shade(agg, cmap=final_cmap, how=how)
-        else:
-            img = tf.shade(agg, cmap=final_cmap, how=how, span=[cmin,cmax])
-
-        # Matplotlib display
-        print("Creating figure...")
-        fig_width = 16.18 * fig_scale
-        fig_height = 10.0 * fig_scale
-        fig, ax = plt.subplots(figsize=(fig_width, fig_height), facecolor='white')
-        ax.imshow(img.to_pil()) # Display the Datashader image
-        ax.set_axis_off()
-        if title is not None:
-            ax.set_title(title, color='black', fontsize=14)  # TODO adjust font size depending on fig width
-
-        # Manually create a colorbar
-        if clabel is not None:
-            if how == 'log':
-                norm = mcolors.LogNorm(vmin=cmin, vmax=cmax)
-            elif how == 'cbrt':
-                # Use PowerNorm with a gamma of 1/3 for cube-root scaling
-                norm = mcolors.PowerNorm(gamma=1./3., vmin=cmin, vmax=cmax)
-            else: # 'linear'
-                norm = mcolors.Normalize(vmin=cmin, vmax=cmax)
-            sm = plt.cm.ScalarMappable(cmap=final_cmap, norm=norm)
-            sm.set_array([])
-            cbar = fig.colorbar(sm, ax=ax, orientation="vertical", fraction=0.023, pad=0.03)
-            cbar.set_label(clabel, color='black')
-            plt.setp(plt.getp(cbar.ax.axes, 'yticklabels'), color='black')
-
-        fig.tight_layout(pad=0)
-
-        if tofile is not None:
-            print(f"Storing to {tofile}...")
-            plt.savefig(tofile, bbox_inches='tight', pad_inches=0.1, dpi=150, facecolor='white')
-        else:
-            print("Showing plot...")
-            plt.show()
-
-        print("Done!")
-
-
-
 
 
     def qdenmed(self, x, xres, xname, y, yres, yname, cond, logx=False, logy=False, offx=0.0, offy=0.0):
