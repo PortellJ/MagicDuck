@@ -795,7 +795,7 @@ class GaiaMagicDuck:
         return H, (x0, x1, y0, y1)
 
 
-    def plot_den2d(df, x='gmag', y='plx', weight='counts', xstep=None, ystep=None,
+    def plot_den2d(df, x, y, weight, xstep=None, ystep=None,
                     xlim=None, ylim=None, bins=None, binsize=None, norm='log', mincnt=3,
                     cmap='turbo', smooth=0.0, density=False, vmin=None, vmax=None,
                     figsize=(12, 8), dpi=100, xlabel=None, ylabel=None, clabel=None, title=None,
