@@ -22,6 +22,8 @@ import healpy as hp
 import warnings
 import matplotlib.patheffects as pe
 from matplotlib.patches import Ellipse
+from scipy import sparse
+from scipy.ndimage import gaussian_filter
 
 
 
@@ -682,3 +684,202 @@ class GaiaMagicDuck:
         plt.ylabel(ylabel)
         plt.grid(True)
 
+
+
+    def _detect_step(v):
+        """
+        Helper for plot_den2d:
+        Quantisation step of a coordinate column (smallest gap between distinct values)
+        """
+        u = np.unique(v)
+        if u.size < 2:
+            raise ValueError("Cannot detect the quantisation step from a single value; pass it explicitly")
+        d = np.diff(u)
+        d = d[d > 1e-9 * max(np.ptp(u), 1e-300)]
+        step = float(d.min())
+        off = np.abs(u / step - np.rint(u / step))
+        if np.max(off) > 1e-3:
+            warnings.warn("Values do not sit on a lattice k*step with the detected step "
+                        f"({step:g}); pass xstep/ystep explicitly", stacklevel=3)
+        return step
+
+
+    def _overlap_matrix(edges_u, n_in):
+        """
+        Helper for plot_den2d:
+        Sparse (n_out x n_in) matrix: fraction of input cell i (unit width) covered by output bin o.
+        `edges_u` are the output bin edges expressed in input-cell units (0 = lower edge of cell 0).
+        """
+        u = np.clip(edges_u, 0.0, n_in)
+        u0, u1 = u[:-1], u[1:]
+        lo = np.floor(u0).astype(np.int64)
+        hi = np.maximum(np.ceil(u1).astype(np.int64), lo + 1)
+        cnt = hi - lo
+        rows = np.repeat(np.arange(u0.size), cnt)
+        first = np.repeat(np.cumsum(cnt) - cnt, cnt)
+        cols = np.repeat(lo, cnt) + (np.arange(rows.size) - first)
+        ov = np.minimum(u1[rows], cols + 1.0) - np.maximum(u0[rows], cols.astype(float))
+        keep = (ov > 0) & (cols < n_in)
+        return sparse.csr_matrix((ov[keep], (rows[keep], cols[keep])), shape=(u0.size, n_in))
+
+
+    def density2d_array(x, y, w, xstep=None, ystep=None, xlim=None, ylim=None,
+                        bins=(900, 600), binsize=None, smooth=0.0, density=False):
+        """
+        Helper for plot_den2d:
+        Area-weighted 2-D histogram of lattice data.
+
+        x, y, w     coordinates (cell centres, on a lattice of spacing xstep/ystep) and the weight
+                    (counts) of each occupied cell.  Missing cells count as zero.
+        xlim, ylim  output range (default: data range, padded by half a cell).
+        bins        (nx, ny) number of output bins, or binsize=(dx, dy) in data units (overrides bins).
+        smooth      optional Gaussian smoothing, sigma in output bins.
+        density     if True, divide by the bin area -> counts per unit x per unit y.
+
+        Returns (H, extent) with H of shape (ny, nx) (row 0 = lowest y) and extent=(x0, x1, y0, y1).
+        """
+        x = np.asarray(x, float); y = np.asarray(y, float); w = np.asarray(w, float)
+        ok = np.isfinite(x) & np.isfinite(y) & np.isfinite(w)
+        x, y, w = x[ok], y[ok], w[ok]
+        if x.size == 0:
+            raise ValueError("No finite data to plot")
+        xstep = _detect_step(x) if xstep is None else float(xstep)
+        ystep = _detect_step(y) if ystep is None else float(ystep)
+
+        ix = np.rint(x / xstep).astype(np.int64)
+        iy = np.rint(y / ystep).astype(np.int64)
+
+        # visible range (in data units); default = full extent of the cells
+        x0 = (ix.min() - 0.5) * xstep if xlim is None else float(xlim[0])
+        x1 = (ix.max() + 0.5) * xstep if xlim is None else float(xlim[1])
+        y0 = (iy.min() - 0.5) * ystep if ylim is None else float(ylim[0])
+        y1 = (iy.max() + 0.5) * ystep if ylim is None else float(ylim[1])
+        if not (x1 > x0 and y1 > y0):
+            raise ValueError("Empty plot range")
+
+        # keep only the cells overlapping the range, then densify (range-limited -> bounded memory)
+        cx0, cx1 = int(np.floor(x0 / xstep + 0.5)), int(np.ceil(x1 / xstep - 0.5))
+        cy0, cy1 = int(np.floor(y0 / ystep + 0.5)), int(np.ceil(y1 / ystep - 0.5))
+        sel = (ix >= cx0) & (ix <= cx1) & (iy >= cy0) & (iy <= cy1)
+        ix, iy, w = ix[sel], iy[sel], w[sel]
+        nx_in, ny_in = cx1 - cx0 + 1, cy1 - cy0 + 1
+        if nx_in * ny_in > 4e8:
+            raise MemoryError(f"Lattice of {nx_in} x {ny_in} cells is too large; restrict xlim/ylim "
+                            "or coarsen the quantisation in the query")
+        A = np.bincount((iy - cy0) * nx_in + (ix - cx0), weights=w,
+                        minlength=nx_in * ny_in).reshape(ny_in, nx_in)
+
+        if binsize is not None:
+            nx = max(1, int(round((x1 - x0) / binsize[0])))
+            ny = max(1, int(round((y1 - y0) / binsize[1])))
+        else:
+            nx, ny = int(bins[0]), int(bins[1])
+        ex = np.linspace(x0, x1, nx + 1)
+        ey = np.linspace(y0, y1, ny + 1)
+
+        # output edges in lattice-cell units (cell k spans [k-0.5, k+0.5]*step -> u in [k-cx0, k-cx0+1])
+        ux = ex / xstep + 0.5 - cx0
+        uy = ey / ystep + 0.5 - cy0
+        if (x1 - x0) / nx < xstep or (y1 - y0) / ny < ystep:
+            warnings.warn(f"Output bins ({(x1-x0)/nx:.3g} x {(y1-y0)/ny:.3g}) are finer than the data "
+                        f"quantisation ({xstep:g} x {ystep:g}): the image will look blocky.  "
+                        "Use fewer bins, or quantise more finely in the query.", stacklevel=2)
+
+        Rx = _overlap_matrix(ux, nx_in)
+        Ry = _overlap_matrix(uy, ny_in)
+        H = Ry @ (Rx @ A.T).T          # (ny, nx) counts per output bin; the product of weights is exact
+        if smooth and smooth > 0:
+            H = gaussian_filter(H, sigma=smooth, mode='nearest')
+        if density:
+            H = H / (((x1 - x0) / nx) * ((y1 - y0) / ny))
+        return H, (x0, x1, y0, y1)
+
+
+    def plot_den2d(df, x='gmag', y='plx', weight='counts', xstep=None, ystep=None,
+                    xlim=None, ylim=None, bins=None, binsize=None, norm='log', mincnt=3,
+                    cmap='turbo', smooth=0.0, density=False, vmin=None, vmax=None,
+                    figsize=(12, 8), dpi=100, xlabel=None, ylabel=None, clabel=None, title=None,
+                    invert_x=False, invert_y=False, colorbar=True, ax=None, tofile=None,
+                    facecolor='white'):
+        """
+        Aliasing-free 2-D density plot from pre-binned (quantised) data,
+        viz. a lattice histogram (columns x, y, weight), e.g. a DuckDB 'GROUP BY' result.
+
+        The input can be any DataFrame-like with 3 columns.
+
+        norm      'log' | 'linear' | 'sqrt' | 'cbrt'.
+        mincnt    bins with fewer summed counts (or less density if density=True) are left blank.
+        bins      (nx, ny); default: about 80 % of the figure's pixel size, i.e. ~1 bin per screen pixel.
+        binsize   (dx, dy) in data units, alternative to `bins`.
+        smooth    Gaussian sigma in output bins (0 = none).
+        density   True -> counts per unit x per unit y, instead of counts per bin.
+        Returns (fig, ax, H, extent).
+
+        Why hexbin shows moire
+        ----------------------
+        The query rounds both coordinates to a regular lattice (e.g. 0.01 mag x 0.01 mas).  hexbin then
+        assigns every lattice point to the nearest hexagon of *another* regular lattice.  Because the two
+        lattices have different periods, the number of data cells that fall inside each hexagon varies
+        periodically (the beat pattern = moire), even for a perfectly uniform field.  Nothing in the
+        colour scale can fix that; it has to be removed in the binning.
+
+        What this method does instead
+        -----------------------------
+        The lattice is an exact, piece-wise constant description of the data: each cell is a box of
+        width `xstep` x `ystep` centred on its coordinates (that is what rounding means).  The output
+        raster is computed by exact area-weighted resampling: every lattice cell hands its counts to the
+        output bins in proportion to the overlapped area.  So
+        * a uniform field gives exactly uniform bins (no beating, whatever the bin size),
+        * total counts are conserved,
+        * output bins can have any size (they do not need to be a multiple of the quantisation step),
+        * `mincnt` acts on the summed counts of the bin (in hexbin, with C=..., `mincnt` counts the
+          number of table rows, not the number of sources).
+        """
+        xs, ys, ws = (np.asarray(df[c]) for c in (x, y, weight))
+        if bins is None and binsize is None:
+            bins = (max(100, int(figsize[0] * dpi * 0.8)), max(100, int(figsize[1] * dpi * 0.8)))
+        H, ext = density2d_array(xs, ys, ws, xstep, ystep, xlim, ylim, bins or (900, 600),
+                                binsize, smooth, density)
+
+        thr = mincnt if mincnt is not None else 0
+        Hm = np.ma.masked_where(~np.isfinite(H) | (H < thr) | ((H <= 0) & (norm == 'log')), H)
+        pos = Hm.compressed()
+        lo = pos.min() if vmin is None and pos.size else vmin
+        hi = pos.max() if vmax is None and pos.size else vmax
+        if lo is None or hi is None:
+            raise ValueError("Nothing left to plot (check mincnt / ranges)")
+        if hi <= lo:
+            hi = lo * 1.01 if lo > 0 else lo + 1.0
+        if norm == 'log':
+            nrm = mcolors.LogNorm(vmin=max(lo, 1e-300), vmax=hi)
+        elif norm == 'sqrt':
+            nrm = mcolors.PowerNorm(0.5, vmin=lo, vmax=hi)
+        elif norm == 'cbrt':
+            nrm = mcolors.PowerNorm(1. / 3., vmin=lo, vmax=hi)
+        elif norm == 'linear':
+            nrm = mcolors.Normalize(vmin=lo, vmax=hi)
+        else:
+            raise ValueError("norm must be 'log', 'linear', 'sqrt' or 'cbrt'")
+
+        if ax is None:
+            fig, ax = plt.subplots(figsize=figsize, dpi=dpi, facecolor=facecolor)
+        else:
+            fig = ax.figure
+        cm = plt.get_cmap(cmap).copy()
+        cm.set_bad(alpha=0.0)
+        im = ax.imshow(Hm, origin='lower', extent=ext, aspect='auto', cmap=cm, norm=nrm,
+                    interpolation='antialiased')
+        ax.set_xlim(ext[1], ext[0]) if invert_x else ax.set_xlim(ext[0], ext[1])
+        ax.set_ylim(ext[3], ext[2]) if invert_y else ax.set_ylim(ext[2], ext[3])
+        ax.set_xlabel(xlabel if xlabel is not None else x)
+        ax.set_ylabel(ylabel if ylabel is not None else y)
+        if title:
+            ax.set_title(title)
+        if colorbar:
+            cbar = fig.colorbar(im, ax=ax, orientation='vertical', fraction=0.04, pad=0.04)
+            if clabel is None:
+                clabel = (f"{weight} per unit {x} per unit {y}" if density else f"{weight} per bin")
+            cbar.set_label(clabel)
+        if tofile is not None:
+            fig.savefig(tofile, bbox_inches='tight', dpi=dpi, facecolor=facecolor)
+        return fig, ax, H, ext
