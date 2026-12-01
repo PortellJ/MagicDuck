@@ -1,5 +1,5 @@
 """
-"Magic Duck" for Gaia data tables.
+Gaia "Magic Duck" for huge data tables.
 
 It should also be applicable to other astronomical catalogues
 or scientific data tables in general.
@@ -18,14 +18,18 @@ import matplotlib.colors as mcolors
 from astropy.coordinates import SkyCoord
 import astropy.units as u
 import math as m
+import healpy as hp
+import warnings
+import matplotlib.patheffects as pe
+from matplotlib.patches import Ellipse
 import datashader as ds
 from datashader import transfer_functions as tf
-import healpy as hp
+
 
 
 class GaiaMagicDuck:
     """
-    "Magic Duck" for Gaia data tables.
+    Gaia "Magic Duck" for huge data tables.
     Author: Jordi Portell (jportell@icc.ub.edu)
 
     This class provides functions to easily query huge tables
@@ -55,6 +59,18 @@ class GaiaMagicDuck:
         Path to the temporary folder to be used by DuckDB, useful
         for e.g. specifying a fast NVMe disk partition.
     """
+
+    # Rotation ICRS -> Galactic (IAU/Hipparcos definition): v_gal = M @ v_icrs
+    _ICRS_TO_GAL = np.array([
+        [-0.0548755604162154, -0.8734370902348850, -0.4838350155487132],
+        [+0.4941094278755837, -0.4448296299600112, +0.7469822444972189],
+        [-0.8676661490190047, -0.1980763734312015, +0.4559837761750669]])
+    # Mean obliquity of the ecliptic at J2000 (IAU 1976)
+    _OBLIQUITY_J2000 = np.radians(23.4392911)
+
+    # Accepted operations and Z-axis scales
+    _REDUCTIONS = ('sum', 'mean', 'max', 'min', 'median', 'mode')
+    _SCALES = ('linear', 'log', 'sqrt', 'cbrt')
 
     def __init__(self, dbfile = None, maintable = None, threads = 2, maxram = "'4GB'", tmpdir = None):
         
@@ -88,9 +104,9 @@ class GaiaMagicDuck:
         # and for the number of bits to be right-shifted (in the HEALPix column)
         # to properly use it at the level specified above
         self.hp_rsh_bits = 39
-        # Finally, indicate that we'll use RA/DEC (not HEALPix) by default
+        # Finally, indicate that we'll use HEALPix (not RA/DEC) by default
         # (this internal attribute can only be 'radec' or 'healpix')
-        self.skymap_option = 'radec'
+        self.skymap_option = 'healpix'
 
 
     def set_main_parquet(self, path):
@@ -242,100 +258,384 @@ class GaiaMagicDuck:
         return self.con.sql(query)
 
 
+    @staticmethod
+    def _frame_name(frame):
+        """Check the validity of the skymap frame provided"""
+        f = str(frame).lower()
+        if f in ('icrs', 'equatorial', 'eq', 'radec'):
+            return 'icrs'
+        if f in ('galactic', 'gal'):
+            return 'galactic'
+        if f in ('ecliptic', 'ecl'):
+            return 'ecliptic'
+        raise ValueError(f"Unknown frame '{frame}' (use 'galactic', 'equatorial' or 'ecliptic')")
+
+
+    @classmethod
+    def _frame_matrix(cls, frame):
+        """3x3 rotation M such that v_frame = M @ v_icrs (directions only).
+
+        The ecliptic is the J2000 mean ecliptic; astropy's 'barycentrictrueecliptic' differs from
+        it by well under an arcminute, far below the size of a map pixel.
+        """
+        f = cls._frame_name(frame)
+        if f == 'icrs':
+            return np.eye(3)
+        if f == 'galactic':
+            return cls._ICRS_TO_GAL
+        c, s = np.cos(cls._OBLIQUITY_J2000), np.sin(cls._OBLIQUITY_J2000)
+        return np.array([[1, 0, 0], [0, c, s], [0, -s, c]], dtype=float)
+
+
     def _hammer_trf(self, lon, lat):
-        """
-        Ancillary function to transform coordinates to a Hammer projection,
-        for the plotsky() function.
-        """
+        """Hammer-Aitoff forward projection (radians) -> x in [-2, 2], y in [-1, 1]."""
         deno = np.sqrt(1 + np.cos(lat) * np.cos(lon / 2))
-        x = (2 * np.sqrt(2) * np.cos(lat) * np.sin(lon / 2)) / deno
-        y = (np.sqrt(2) * np.sin(lat)) / deno
+        deno = np.maximum(deno, 1e-9)
+        x = (2 * np.cos(lat) * np.sin(lon / 2)) / deno
+        y = np.sin(lat) / deno
         return x, y
 
 
-    def plotsky(self, radec, pmap, reducefunc, binscale, clabel, title,
-                cmin = None, cmax = None, cmap = 'turbo', tofile = None,
-                doecliptic = False, rot = 0):
-        """
-        DEPRECATED, use plotsky_ds() instead.
-        Plot a skymap in Galactic coordinates using Matplotlib.
-        It can be a bit slow (around 1 minute depending on the plot size,
-        number of bins retrieved from the query, etc.)
+    @staticmethod
+    def _hammer_inverse(x, y):
+        """Inverse of _hammer_trf.  Returns (inside_mask, lon, lat) in radians."""
+        z2 = 1.0 - x ** 2 / 8.0 - y ** 2 / 2.0
+        inside = z2 >= 0.5
+        z = np.sqrt(np.clip(z2, 0.0, None))
+        xs, ys = np.sqrt(2.0) * x, np.sqrt(2.0) * y
+        lon = 2.0 * np.arctan2(z * xs, 2.0 * (2.0 * z2 - 1.0))
+        lat = np.arcsin(np.clip(z * ys, -1.0, 1.0))
+        return inside, lon, lat
 
-        Parameters
-        ----------
-        radec : dataframe
-            dataframe with the 'ra' and 'dec' keys
-        pmap : array
-            pixel map, i.e. values per ra/dec bin (in principle from the same dataframe), e.g. skymap['counts']
-        reducefunc : reduce_C_function
-            reduce_C_function to use for the bins, e.g. np.sum or np.median
-        binscale : str
-            Either "log" for logarithmic bins/scale, or None for linear scale
-        clabel : str
-            Label for the pixels (for the colorbar), e.g. "Counts"
-        title : str
-            Plot title
-        cmin, cmax : float
-            Min/max colormap values to be shown
-        cmap : str
-            Color map to be used. Some recommended ones: 'turbo', 'Greys_r', 'inferno', 'gist_ncar'...
-            (you can add "_r" to reverse the map)
-        tofile : str
-            You can indicate here a PNG filename to save the figure *instead* of showing it.
-        doecliptic : bool
-            True to use Ecliptic coordinates, False for Galactic
-        rot : int
-            You can indicate the degrees that you want to rotate the skymap (just for Galactic, along 'l')
+
+    @classmethod
+    def _aggregate_hpix(cls, hpix, values, shift, how):
+        """Degrade nested HEALPix indices by `shift` bits (2 bits per level) and reduce.
+
+        Returns (sorted unique cell indices, reduced values).
         """
-        import matplotlib.style as mplstyle
-        print("Mean of values: ", np.mean(pmap.values))
-        print("Median of values: ", np.median(pmap.values))
-        rse = 0.390152 * ((np.percentile(pmap.values, 90)) - (np.percentile(pmap.values, 10)))
-        print("RSE of values: ", rse)
-        print("Reducefunc of values: ", reducefunc(pmap.values))
-        print("Count of values: ", np.sum(pmap.values))
-        print("Getting coordinates...")
-        # Get the coordinates and convert them to Galactic
-        coords = SkyCoord(ra = radec['qra'].values * u.deg, dec = radec['qdec'].values * u.deg, frame='icrs')
-        if (doecliptic):
-            newcoords = coords.barycentrictrueecliptic
-            l_or_lambda = newcoords.lon.wrap_at(180 * u.deg).radian
-            b_or_beta = newcoords.lat.radian
+        hpix = np.asarray(hpix, dtype=np.int64)
+        values = np.asarray(values, dtype=float)
+        ok = np.isfinite(values) & (hpix >= 0)
+        df = pd.DataFrame({'k': hpix[ok] >> shift, 'v': values[ok]})
+        if df.empty:
+            raise ValueError("No finite data to plot")
+        if how == 'mode':
+            cnt = df.groupby(['k', 'v'], sort=True).size().rename('n').reset_index()
+            cnt = cnt.sort_values(['k', 'n', 'v'], ascending=[True, False, True])
+            cnt = cnt.drop_duplicates('k')
+            return cnt['k'].to_numpy(np.int64), cnt['v'].to_numpy(float)
+        res = getattr(df.groupby('k', sort=True)['v'], how)()
+        return res.index.to_numpy(np.int64), res.to_numpy(float)
+
+
+    def _render_skymap(self, keys, vals, nside, frame, rot_rad, redfunc, W, H, ss):
+        """Inverse-map the aggregated HEALPix cells onto a W x H Hammer-Aitoff raster.
+
+        Returns (data, coverage), both (H, W): `data` has NaN where there is no value,
+        `coverage` is the fraction of the pixel lying inside the map ellipse (for anti-aliased edges).
+        """
+        Minv = self._frame_matrix(frame).T          # frame -> ICRS (HEALPix frame)
+        dx, dy = 4.0 / W, 2.0 / H
+        xc = -2.0 + (np.arange(W) + 0.5) * dx
+        yc = 1.0 - (np.arange(H) + 0.5) * dy
+        offs = (np.arange(ss) + 0.5) / ss - 0.5
+        n = H * W
+
+        tot, nhit, nin = np.zeros(n), np.zeros(n), np.zeros(n)
+        ext = np.full(n, np.nan) if redfunc in ('max', 'min') else None
+        fext = np.fmax if redfunc == 'max' else np.fmin
+        stack = np.full((ss * ss, n), np.nan) if redfunc == 'median' else None
+        centre = np.full(n, np.nan) if redfunc == 'mode' else None
+        kc, k = (ss * ss) // 2, 0
+
+        # dense lookup table over all cells (up to ~0.5 GB) when affordable, else binary search
+        npix_agg = 12 * nside * nside
+        dense = None
+        if npix_agg <= 64_000_000:
+            dense = np.full(npix_agg, np.nan)
+            dense[keys] = vals
+
+        for oy in offs:
+            for ox in offs:
+                X, Y = np.meshgrid(xc + ox * dx, yc + oy * dy)
+                inside, lon, lat = self._hammer_inverse(X.ravel(), Y.ravel())
+                idx = np.flatnonzero(inside)
+                lam = -lon[idx] - rot_rad          # sky longitude in the map frame (east to the left)
+                cl = np.cos(lat[idx])
+                vm = np.vstack([cl * np.cos(lam), cl * np.sin(lam), np.sin(lat[idx])])
+                vi = Minv @ vm
+                pix = hp.vec2pix(nside, vi[0], vi[1], vi[2], nest=True)
+                if dense is not None:
+                    v = dense[pix]                      # O(1) gather, much faster than a binary search
+                else:
+                    pos = np.minimum(np.searchsorted(keys, pix), keys.size - 1)
+                    v = np.where(keys[pos] == pix, vals[pos], np.nan)
+                hit = ~np.isnan(v)
+
+                nin[idx] += 1
+                nhit[idx] += hit
+                tot[idx] += np.where(hit, v, 0.0)
+                if ext is not None:
+                    ext[idx] = fext(ext[idx], v)
+                if stack is not None:
+                    stack[k, idx] = v
+                if centre is not None and k == kc:
+                    centre[idx] = v
+                k += 1
+
+        with np.errstate(invalid='ignore', divide='ignore'):
+            if redfunc == 'sum':
+                # value summed over the whole output pixel: mean cell value x cells per pixel
+                n_inside_full = 2.0 * np.pi / (dx * dy)
+                cells_per_pixel = 12.0 * nside ** 2 / n_inside_full
+                data = tot / np.maximum(nin, 1) * cells_per_pixel
+                data[nhit == 0] = np.nan
+            elif redfunc == 'mean':
+                data = tot / nhit
+            elif redfunc in ('max', 'min'):
+                data = ext
+            elif redfunc == 'median':
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', RuntimeWarning)
+                    data = np.nanmedian(stack, axis=0)
+            else:  # mode
+                data = centre
+        data = np.where(nin > 0, data, np.nan)
+        return data.reshape(H, W), (nin / (ss * ss)).reshape(H, W)
+
+
+    # Per-area units allowed
+    _AREA_LABELS = {'deg2': 'deg$^2$', 'arcmin2': 'arcmin$^2$', 'arcsec2': 'arcsec$^2$', 'sr': 'sr'}
+    _SR_TO_UNIT = {'deg2': (180.0 / np.pi) ** 2, 'arcmin2': (180.0 * 60.0 / np.pi) ** 2,
+                   'arcsec2': (180.0 * 3600.0 / np.pi) ** 2, 'sr': 1.0}
+
+
+    @classmethod
+    def _area_divisor(cls, redfunc, lev_ref, n_inside_full, unit):
+        """Area (in `unit`) by which the rendered raster is divided to get a surface density.
+
+        'sum' raster values are totals per output pixel -> divide by the pixel area (the map is
+        equal-area: 4*pi sr spread over n_inside_full pixels).  The other reductions are per-cell
+        values at the data level -> divide by the area of one data-level HEALPix cell.
+        """
+        if unit not in cls._SR_TO_UNIT:
+            raise ValueError(f"area_unit must be one of {tuple(cls._SR_TO_UNIT)}")
+        if redfunc == 'sum':
+            area_sr = 4.0 * np.pi / n_inside_full
         else:
-            newcoords = coords.galactic
-            l_shifted = newcoords.l + rot * u.deg
-            l_or_lambda = -(l_shifted.wrap_at(180 * u.deg).radian)
-            b_or_beta = newcoords.b.radian
-        print("Transforming to Hammer...")
-        l_rad_tr, b_rad_tr = self._hammer_trf(l_or_lambda, b_or_beta)
-        print("Creating figure...")
-        # Create the figure with Hammer projection (using the golden ratio)
-        plt.figure(figsize=(16.18, 10))
-        ax = plt.subplot(111, projection="hammer")
-        hb = ax.hexbin(l_rad_tr, b_rad_tr, C = pmap, gridsize=800, cmap=cmap, \
-                       reduce_C_function=reducefunc, mincnt=1, bins=binscale, \
-                       vmin=cmin, vmax=cmax, antialiased=False)
-        cbar = plt.colorbar(hb, orientation="vertical", fraction=0.023, pad=0.03)
-        cbar.set_label(clabel + " per 25 arcmin²")
-        plt.grid(False)
-        ax.set_xticklabels([])
-        ax.set_yticklabels([])
-        plt.title(title)
-        mplstyle.use('fast')
-        if (tofile is not None):
-            print("Storing to " + tofile + "...")
-            plt.savefig(tofile, bbox_inches='tight', pad_inches=0.1)
+            area_sr = 4.0 * np.pi / (12.0 * 4.0 ** lev_ref)
+        return area_sr * cls._SR_TO_UNIT[unit]
+
+
+    # skymap graticule
+    def _draw_graticule(self, ax, map_frame, grid_frame, rot_rad, step, labels,
+                        color, alpha, lw, fontsize):
+        R = self._frame_matrix(map_frame) @ self._frame_matrix(grid_frame).T
+        same = self._frame_name(map_frame) == self._frame_name(grid_frame)
+
+        def project(lam_g, lat_g):
+            lam_g, lat_g = np.broadcast_arrays(np.asarray(lam_g, float), np.asarray(lat_g, float))
+            cl = np.cos(lat_g)
+            w = R @ np.vstack([cl * np.cos(lam_g), cl * np.sin(lam_g), np.sin(lat_g)])
+            lam = np.arctan2(w[1], w[0])
+            b = np.arcsin(np.clip(w[2], -1, 1))
+            lon = (-(lam + rot_rad) + np.pi) % (2 * np.pi) - np.pi
+            x, y = self._hammer_trf(lon, b)
+            return lon, x, y
+
+        def draw(lam_g, lat_g):
+            lon, x, y = project(lam_g, lat_g)
+            brk = np.flatnonzero(np.abs(np.diff(lon)) > 1.5 * np.pi) + 1   # cut lines at the seam
+            ax.plot(np.insert(x, brk, np.nan), np.insert(y, brk, np.nan), color=color,
+                    alpha=alpha, lw=lw, solid_capstyle='butt', zorder=3)
+
+        meridians = np.arange(0.0, 360.0, step)
+        parallels = np.arange(-90.0 + step, 90.0 - 1e-9, step)
+        lat_line = np.radians(np.linspace(-90, 90, 721))
+        lon_line = np.radians(np.linspace(0, 360, 1441))
+        for m_ in meridians:
+            draw(np.radians(m_), lat_line)
+        for p_ in parallels:
+            draw(lon_line, np.radians(p_))
+
+        ax.add_patch(Ellipse((0, 0), 4, 2, fill=False, ec=color, lw=lw * 1.5, alpha=min(1, alpha + 0.3),
+                             zorder=4))
+
+        if labels and same:
+            halo = [pe.withStroke(linewidth=2.0, foreground='white')]
+            for m_ in meridians:
+                lon, x, y = project(np.radians(m_), 0.0)
+                if abs(lon[0]) > np.radians(175):
+                    continue
+                ax.text(x[0], y[0] + 0.015, f"{m_:g}°", fontsize=fontsize, ha='center', va='bottom',
+                        color='k', path_effects=halo, zorder=5)
+            for p_ in np.concatenate([parallels]):
+                lat = np.radians(p_)
+                txt = "0°" if p_ == 0 else f"{p_:+g}°"
+                ax.text(-2 * np.cos(lat) - 0.03, np.sin(lat), txt, fontsize=fontsize,
+                        ha='right', va='center', color='k', zorder=5)
+
+
+    def plotsky(self, radec, pmap, redfunc='sum', binscale='linear',
+                clabel=None, title=None, cmin=None, cmax=None, cmap='turbo',
+                tofile=None, doecliptic=False, doequat=False, rot=0, grid=False,
+                raster_width=None, fig_scale=0.75,
+                grid_step=30, grid_labels=True, grid_color='k', grid_alpha=0.35, grid_lw=0.6,
+                dpi=150, supersample=3, cells_per_pixel=4, nodata_color='none',
+                hplev=None, return_fig=False, per_area=False, area_unit='deg2'):
+        """All-sky Hammer-Aitoff map from HEALPix (or ra/dec) data.
+
+        radec        DataFrame with column 'hpix' (nested HEALPix index at level `hplev`) when
+                     self.skymap_option == 'healpix', otherwise columns 'qra', 'qdec' (degrees, ICRS).
+        pmap         values to plot, one per row of `radec`.
+        redfunc      'sum' | 'mean' | 'max' | 'min' | 'median' | 'mode'.  'sum' is the total per
+                     *output pixel* (like Datashader's ds.sum), so it depends on raster_width.
+        binscale     'linear' | 'log' | 'sqrt' | 'cbrt' (image and colour bar share the same norm).
+        doecliptic / doequat   map frame (default: Galactic).  rot: rotation of the central longitude (deg).
+        grid         False | True (graticule in the map frame) | 'galactic' | 'equatorial' | 'ecliptic'
+                     (graticule in another frame, e.g. an equatorial grid over a Galactic map).
+        grid_step    graticule spacing in degrees; grid_labels only for graticules in the map frame.
+        raster_width width of the raster in pixels; None = match the final figure size (recommended).
+        supersample  sub-pixel samples per axis (3 -> 9 samples per pixel).
+        cells_per_pixel  target number of HEALPix cells per output pixel (the data are degraded to
+                     roughly this resolution, never above the data level).
+        nodata_color colour for pixels inside the map without data ('none' = transparent).
+        return_fig   return (fig, ax) instead of None.
+        per_area     if True, show the quantity per unit solid angle (colour bar, cmin and cmax are then
+                     in those units).  'sum': total per area, independent of raster_width and of the
+                     level the data are degraded to (e.g. counts per deg^2).  'mean'/'median'/'max'/
+                     'min'/'mode': the per-cell value divided by the area of one *data-level* cell, which
+                     is only meaningful for extensive quantities (counts, flux), not for e.g. a mean
+                     magnitude.  Note that cells missing from the data are skipped, not counted as 0.
+        area_unit    'deg2' | 'arcmin2' | 'arcsec2' | 'sr'.
+        """
+        if redfunc not in self._REDUCTIONS:
+            raise ValueError(f"redfunc must be one of {self._REDUCTIONS}")
+        if binscale not in self._SCALES:
+            raise ValueError(f"binscale must be one of {self._SCALES}")
+
+        if doecliptic:
+            frame = 'ecliptic'
+        elif doequat:
+            frame = 'icrs'
         else:
-            print("Showing...")
+            frame = 'galactic'
+        rot_rad = np.radians(rot)
+
+        # ---- raster geometry (square pixels, ellipse 2:1 filling [-2,2]x[-1,1]) ----
+        fig_width = 16.18 * fig_scale
+        fig_height = 10.0 * fig_scale
+        if raster_width is None:
+            raster_width = int(fig_width * dpi * 0.9)
+        W = max(200, int(round(raster_width / 2.0)) * 2)
+        H = W // 2
+        ss = max(1, int(supersample))
+
+        # ---- choose the HEALPix level to aggregate at ----
+        n_inside_full = 2.0 * np.pi / ((4.0 / W) * (2.0 / H))
+        lev_target = int(np.ceil(0.5 * np.log2(n_inside_full * cells_per_pixel / 12.0)))
+        lev_target = max(0, lev_target)
+
+        values = np.asarray(pmap, dtype=float).ravel()
+        if self.skymap_option == 'healpix':
+            lev_data = self.hplev if hplev is None else hplev
+            hpix = np.asarray(radec['hpix'], dtype=np.int64).ravel()
+            lev = min(lev_data, lev_target)
+            shift = 2 * (lev_data - lev)
+            lev_ref = lev_data
+        else:
+            lev = min(lev_target, 13)
+            lev_ref = lev
+            ra = np.asarray(radec['qra'], dtype=float).ravel()
+            dec = np.asarray(radec['qdec'], dtype=float).ravel()
+            good = np.isfinite(ra) & np.isfinite(dec)
+            hpix = np.full(ra.shape, -1, dtype=np.int64)
+            hpix[good] = hp.ang2pix(2 ** lev, ra[good], dec[good], nest=True, lonlat=True)
+            shift = 0
+        if hpix.shape != values.shape:
+            raise ValueError("radec and pmap must have the same length")
+        nside = 2 ** lev
+        keys, vals = self._aggregate_hpix(hpix, values, shift, redfunc)
+
+        data, cover = self._render_skymap(keys, vals, nside, frame, rot_rad, redfunc, W, H, ss)
+
+        if per_area:
+            data = data / self._area_divisor(redfunc, lev_ref, n_inside_full, area_unit)
+            if clabel is not None:
+                clabel = f"{clabel} [per {self._AREA_LABELS[area_unit]}]"
+
+        # ---- colour scale ----
+        finite = data[np.isfinite(data)]
+        if binscale == 'log':
+            finite = finite[finite > 0]
+        if cmin is None:
+            cmin = finite.min() if finite.size else (1.0 if binscale == 'log' else 0.0)
+        if cmax is None:
+            cmax = finite.max() if finite.size else cmin + 1.0
+        if cmax <= cmin:
+            cmax = cmin * 1.01 if cmin > 0 else cmin + 1.0
+        if binscale == 'log':
+            norm = mcolors.LogNorm(vmin=cmin, vmax=cmax)
+        elif binscale == 'sqrt':
+            norm = mcolors.PowerNorm(0.5, vmin=cmin, vmax=cmax)
+        elif binscale == 'cbrt':
+            norm = mcolors.PowerNorm(1. / 3., vmin=cmin, vmax=cmax)
+        else:
+            norm = mcolors.Normalize(vmin=cmin, vmax=cmax)
+
+        final_cmap = plt.get_cmap(cmap).copy()
+        final_cmap.set_bad(nodata_color)
+        masked = np.ma.masked_invalid(data)
+        if binscale == 'log':
+            masked = np.ma.masked_where(data <= 0, masked)
+        rgba = final_cmap(norm(masked))
+        rgba[..., 3] = rgba[..., 3] * cover          # anti-aliased ellipse edge
+
+        # ---- figure ----
+        fig, ax = plt.subplots(figsize=(fig_width, fig_height), dpi=dpi, facecolor='white')
+        ax.imshow(rgba, extent=(-2, 2, -1, 1), origin='upper', interpolation='antialiased',
+                  aspect='equal', zorder=1)
+        if grid:
+            gframe = frame if grid is True else self._frame_name(grid)
+            self._draw_graticule(ax, frame, gframe, rot_rad, grid_step, grid_labels,
+                                 grid_color, grid_alpha, grid_lw, fontsize=max(6.0, 10.0 * fig_scale))
+            ax.set_xlim(-2.2, 2.05)
+            ax.set_ylim(-1.05, 1.05)
+        else:
+            ax.set_xlim(-2.0, 2.0)
+            ax.set_ylim(-1.0, 1.0)
+        ax.set_axis_off()
+        if title is not None:
+            ax.set_title(title, color='black', fontsize=14)  # TODO adjust font size depending on fig width
+
+        if clabel is not None:
+            sm = plt.cm.ScalarMappable(cmap=final_cmap, norm=norm)
+            sm.set_array([])
+            cbar = fig.colorbar(sm, ax=ax, orientation="vertical", fraction=0.023, pad=0.03)
+            cbar.set_label(clabel, color='black')
+            plt.setp(plt.getp(cbar.ax.axes, 'yticklabels'), color='black')
+
+        fig.tight_layout(pad=0)
+
+        if tofile is not None:
+            fig.savefig(tofile, bbox_inches='tight', pad_inches=0.1, dpi=dpi, facecolor='white')
+            if not return_fig:
+                plt.close(fig)
+        elif not return_fig:
             plt.show()
-        print("Done!")
+        if return_fig:
+            return fig, ax
+
+
+
 
 
     def _hammer_trf_ds(self, lon, lat):
         """
         Ancillary function,
         same as _hammer_trf() but for the datashader-based plotsky.
+        DEPRECATED
         """
         deno = np.sqrt(1 + np.cos(lat) * np.cos(lon / 2))
         # Clip to avoid division by zero at the poles of the projection
@@ -351,6 +651,7 @@ class GaiaMagicDuck:
                            raster_width=1200, fig_scale=0.75):
         """
         Plots a skymap in Galactic or Ecliptic coordinates using Datashader for high performance.
+        DEPRECATED
 
         Parameters
         ----------
@@ -518,6 +819,9 @@ class GaiaMagicDuck:
         print("Done!")
 
 
+
+
+
     def qdenmed(self, x, xres, xname, y, yres, yname, cond, logx=False, logy=False, offx=0.0, offy=0.0):
         """
         Run a query (actually 2 queries) to get a density plot plus a running median.
@@ -573,3 +877,4 @@ class GaiaMagicDuck:
         plt.xlabel(xlabel)
         plt.ylabel(ylabel)
         plt.grid(True)
+

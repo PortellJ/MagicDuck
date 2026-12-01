@@ -19,7 +19,6 @@ You should please also acknowledge the use of this *"MagicDuck data analysis too
 ## Description
 
 This project relies on [DuckDB](https://duckdb.org/), [JupyterHub](https://jupyter.org/hub), [Python](https://www.python.org/) and [Docker](https://www.docker.com/).
-It also makes use of the [Datashader](https://datashader.org/) Python package.
 
 The tool is composed of the following main components:
 

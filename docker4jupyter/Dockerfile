@@ -24,7 +24,12 @@ RUN python3 -m venv /opt/jupyterhub && \
 RUN /opt/jupyterhub/bin/pip install matplotlib numpy duckdb pandas scipy astropy astroquery datashader healpy pyarrow ipywidgets jupyter-resource-usage && \
    /opt/jupyterhub/bin/pip install --upgrade duckdb
 
-# Allow users to install their own packages
+# Allow users to install their own packages.
+# With this, a user can run:
+#     %pip install --user some_package
+# ...in a notebook cell, then restarting the kernel.
+# NOTE: With this, the user's self-installed package and version will take precedence over a system's one.
+# They may always run "pip uninstall" on that package, or even delete their "~/.local" folder to cleanup everything.
 RUN sed -i 's/^include-system-site-packages = false/include-system-site-packages = true/' /opt/jupyterhub/pyvenv.cfg
 
 # Settings, logo and helper module live in the image (NOT in a mounted volume)
