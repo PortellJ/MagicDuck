@@ -686,6 +686,7 @@ class GaiaMagicDuck:
 
 
 
+    @classmethod
     def _detect_step(v):
         """
         Helper for plot_den2d:
@@ -704,6 +705,7 @@ class GaiaMagicDuck:
         return step
 
 
+    @classmethod
     def _overlap_matrix(edges_u, n_in):
         """
         Helper for plot_den2d:
@@ -723,6 +725,7 @@ class GaiaMagicDuck:
         return sparse.csr_matrix((ov[keep], (rows[keep], cols[keep])), shape=(u0.size, n_in))
 
 
+    @classmethod
     def density2d_array(x, y, w, xstep=None, ystep=None, xlim=None, ylim=None,
                         bins=(900, 600), binsize=None, smooth=0.0, density=False):
         """
@@ -743,8 +746,8 @@ class GaiaMagicDuck:
         x, y, w = x[ok], y[ok], w[ok]
         if x.size == 0:
             raise ValueError("No finite data to plot")
-        xstep = _detect_step(x) if xstep is None else float(xstep)
-        ystep = _detect_step(y) if ystep is None else float(ystep)
+        xstep = self._detect_step(x) if xstep is None else float(xstep)
+        ystep = self._detect_step(y) if ystep is None else float(ystep)
 
         ix = np.rint(x / xstep).astype(np.int64)
         iy = np.rint(y / ystep).astype(np.int64)
@@ -785,8 +788,8 @@ class GaiaMagicDuck:
                         f"quantisation ({xstep:g} x {ystep:g}): the image will look blocky.  "
                         "Use fewer bins, or quantise more finely in the query.", stacklevel=2)
 
-        Rx = _overlap_matrix(ux, nx_in)
-        Ry = _overlap_matrix(uy, ny_in)
+        Rx = self._overlap_matrix(ux, nx_in)
+        Ry = self._overlap_matrix(uy, ny_in)
         H = Ry @ (Rx @ A.T).T          # (ny, nx) counts per output bin; the product of weights is exact
         if smooth and smooth > 0:
             H = gaussian_filter(H, sigma=smooth, mode='nearest')
@@ -795,7 +798,7 @@ class GaiaMagicDuck:
         return H, (x0, x1, y0, y1)
 
 
-    def plot_den2d(df, x, y, weight, xstep=None, ystep=None,
+    def plot_den2d(self, df, x, y, weight, xstep=None, ystep=None,
                     xlim=None, ylim=None, bins=None, binsize=None, norm='log', mincnt=3,
                     cmap='turbo', smooth=0.0, density=False, vmin=None, vmax=None,
                     figsize=(12, 8), dpi=100, xlabel=None, ylabel=None, clabel=None, title=None,
@@ -838,7 +841,7 @@ class GaiaMagicDuck:
         xs, ys, ws = (np.asarray(df[c]) for c in (x, y, weight))
         if bins is None and binsize is None:
             bins = (max(100, int(figsize[0] * dpi * 0.8)), max(100, int(figsize[1] * dpi * 0.8)))
-        H, ext = density2d_array(xs, ys, ws, xstep, ystep, xlim, ylim, bins or (900, 600),
+        H, ext = self.density2d_array(xs, ys, ws, xstep, ystep, xlim, ylim, (bins or (900, 600)),
                                 binsize, smooth, density)
 
         thr = mincnt if mincnt is not None else 0
