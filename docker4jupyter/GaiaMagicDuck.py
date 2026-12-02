@@ -788,6 +788,59 @@ class GaiaMagicDuck:
         return out
 
 
+    @staticmethod
+    def _dens_parse_quantiles(profile):
+        """Percentile specification -> sorted list of unique quantile fractions in [0, 1].
+
+        Accepted: True or 'median' (-> 0.5); a number or a list of numbers, where a value <= 1 is
+        a fraction (0.01, 0.99; 1 = the maximum) and a value > 1 is a percentage (50, 99); and
+        strings with an explicit percent marker: '1%', 'p1', 'q99.9' (always percentages).
+        So [50, 0.99, 0.01] means the 50th, 99th and 1st percentiles.
+        """
+        if profile is True:
+            items = ['median']
+        elif isinstance(profile, (str, int, float, np.number)):
+            items = [profile]
+        else:
+            items = list(profile)
+        if not items:
+            raise ValueError("profile is empty")
+        qs = []
+        for it in items:
+            if isinstance(it, str):
+                s = it.strip().lower()
+                if s in ('median', 'med'):
+                    q = 0.5
+                else:
+                    m = re.fullmatch(r'([pq]?)\s*(\d+(?:\.\d+)?)\s*(%?)', s)
+                    if not m or not (m.group(1) or m.group(3)):
+                        raise ValueError(f"Cannot read percentile {it!r}; use e.g. '1%', 'p1', 'q99' "
+                                         "or 'median'")
+                    q = float(m.group(2)) / 100.0
+            else:
+                v = float(it)
+                if v == 1.0:
+                    warnings.warn("profile value 1 is read as the 100th percentile (the maximum); "
+                                  "for the 1st percentile use 0.01 or '1%'", stacklevel=3)
+                    q = 1.0
+                elif 0.0 <= v < 1.0:
+                    q = v
+                elif 1.0 < v <= 100.0:
+                    q = v / 100.0
+                else:
+                    raise ValueError(f"percentile {it!r} is outside [0, 100]")
+            if not 0.0 <= q <= 1.0:
+                raise ValueError(f"percentile {it!r} is outside [0, 100]")
+            qs.append(round(q, 12))
+        return sorted(set(qs))
+
+
+    @staticmethod
+    def _dens_qlabel(q):
+        """Legend label of a quantile fraction: 'median', '1%', '99%', ..."""
+        return 'median' if abs(q - 0.5) < 1e-12 else f"{100.0 * q:g}%"
+
+
     def densarray_ds(self, x, y, w, xstep=None, ystep=None, xlim=None, ylim=None,
                      bins=(900, 600), binsize=None, smooth=0.0, density=False,
                      reduce='sum', cell_weight=None, return_n=False):
@@ -912,6 +965,89 @@ class GaiaMagicDuck:
         return (H, extent, N) if return_n else (H, extent)
 
 
+    def densprofile_ds(self, x, y, w, quantiles=(0.5,), xstep=None, ystep=None, lim=None,
+                       bins=100, binsize=None, axis='x', min_count=10):
+        """Percentile profile of lattice data.
+
+        axis='x' (default): for each bin along X, the quantiles of the distribution of Y over *all*
+        Y values (weighted by `w`, normally the counts).  axis='y' does the same with the roles of
+        X and Y swapped (bins along Y, quantiles of X).
+
+        x, y         cell-centre coordinates on a lattice of spacing xstep / ystep.
+        w            non-negative weight of each cell (normally counts); empty cells may be absent.
+        quantiles    see _dens_parse_quantiles: [50, 0.99, 0.01] = 50th, 99th and 1st percentile.
+        lim          (lo, hi) range along the binned axis (default: data range).
+        bins         number of bins along the binned axis; binsize = bin width in data units instead.
+        min_count    bins with less summed weight than this are left NaN (a line gap).
+
+        The same model as the image is used: every lattice cell is a box, shared among the bins in
+        proportion to the overlapped area along the binned axis, and uniformly distributed over its
+        own extent along the other axis.  Hence the quantiles vary smoothly (they are not stuck on
+        the lattice values) and do not show moire for any bin size.  The quantiles use the whole
+        data range of the other coordinate, not just a visible window.
+
+        Returns (centres, n, Q, qs): bin centres, summed weight per bin, Q of shape
+        (len(qs), nbins) with the quantile values (NaN where n < min_count), and the parsed
+        quantile fractions qs.
+        """
+        if axis not in ('x', 'y'):
+            raise ValueError("axis must be 'x' or 'y'")
+        if axis == 'y':                                    # same computation, roles swapped
+            return self.densprofile_ds(y, x, w, quantiles, ystep, xstep, lim, bins, binsize, 'x',
+                                       min_count)
+        qs = self._dens_parse_quantiles(quantiles)
+        x = np.asarray(x, float); y = np.asarray(y, float); w = np.asarray(w, float)
+        ok = np.isfinite(x) & np.isfinite(y) & np.isfinite(w)
+        if np.any(w[ok] < 0):
+            raise ValueError("profile weights must be non-negative")
+        ok &= w > 0
+        x, y, w = x[ok], y[ok], w[ok]
+        if x.size == 0:
+            raise ValueError("No data with positive weight to build a profile from")
+        xstep = self._dens_detect_step(x) if xstep is None else float(xstep)
+        ystep = self._dens_detect_step(y) if ystep is None else float(ystep)
+        ix = np.rint(x / xstep).astype(np.int64)
+        iy = np.rint(y / ystep).astype(np.int64)
+
+        x0 = (ix.min() - 0.5) * xstep if lim is None else float(lim[0])
+        x1 = (ix.max() + 0.5) * xstep if lim is None else float(lim[1])
+        if not x1 > x0:
+            raise ValueError("Empty profile range")
+        nb = max(1, int(round((x1 - x0) / binsize))) if binsize is not None else int(bins)
+        cx0, cx1 = int(np.floor(x0 / xstep + 0.5)), int(np.ceil(x1 / xstep - 0.5))
+        sel = (ix >= cx0) & (ix <= cx1)
+        if not sel.any():
+            raise ValueError("No data inside the profile range")
+        ix, iy, w = ix[sel], iy[sel], w[sel]
+        nx_in = cx1 - cx0 + 1
+        iy0 = int(iy.min())
+        ny_in = int(iy.max()) - iy0 + 1
+
+        edges = np.linspace(x0, x1, nb + 1)
+        Rx = self._dens_overlap_matrix(edges / xstep + 0.5 - cx0, nx_in)       # (nb, nx_in)
+        A = sparse.coo_matrix((w, (ix - cx0, iy - iy0)), shape=(nx_in, ny_in)).tocsr()
+        M = (Rx @ A).tocsr()                     # (nb, ny_in) sparse: mass of each Y row in each bin
+        M.eliminate_zeros()
+        M.sort_indices()
+        n = np.asarray(M.sum(axis=1)).ravel()
+
+        qa = np.asarray(qs)
+        Q = np.full((qa.size, nb), np.nan)
+        for b in range(nb):
+            s, e = M.indptr[b], M.indptr[b + 1]
+            if e == s or n[b] < min_count:
+                continue
+            d = M.data[s:e]
+            rows = M.indices[s:e]
+            cum = np.cumsum(d)
+            t = qa * cum[-1]
+            k = np.minimum(np.searchsorted(cum, t, side='left'), d.size - 1)   # first cum >= t
+            f = np.clip((t - (cum[k] - d[k])) / d[k], 0.0, 1.0)               # position inside that row
+            Q[:, b] = (rows[k] + iy0 - 0.5 + f) * ystep
+        centres = 0.5 * (edges[:-1] + edges[1:])
+        return centres, n, Q, qs
+
+
     @staticmethod
     def _dens_norm(how, lo, hi):
         """Colour normalisation: 'log' | 'linear' | 'sqrt' | 'cbrt'."""
@@ -998,7 +1134,10 @@ class GaiaMagicDuck:
                  invert_x=False, invert_y=False, colorbar=True, ax=None, tofile=None,
                  facecolor='white',
                  reduce='sum', cell_weight=None, xlog10=False, ylog10=False,
-                 grid=False, grid_kw=None, log_labels='sci'):
+                 grid=False, grid_kw=None, log_labels='sci',
+                 profile=None, profile_axis='x', profile_bins=100, profile_mincnt=10,
+                 profile_weight=None, profile_color='magenta', profile_lw=2.0,
+                 profile_kw=None, profile_legend=None, return_profile=False):
         """Density plot of a DuckDB-style lattice histogram (columns x, y, weight).
 
         weight       column with the value of each cell (counts for reduce='sum').
@@ -1022,7 +1161,35 @@ class GaiaMagicDuck:
         binsize      (dx, dy) in data (log10 if xlog10) units, alternative to `bins`.
         smooth       Gaussian sigma in output bins (0 = none).
         density      reduce='sum' only: counts per unit x per unit y (per dex on log10 axes).
+
+        profile      overlay percentile line(s): for each bin along X, the percentiles of the
+                     distribution of Y over all Y values.  None/False = off; True = the median;
+                     or a list such as [50, 0.99, 0.01]: a value <= 1 is a fraction (0.99, 0.01;
+                     1 = the maximum), a value > 1 is a percentage (50, 99), and '1%', 'p1', 'q99'
+                     or 'median' are also understood.  [50, 0.99, 0.01] = 50th, 99th, 1st percentile.
+        profile_axis 'x' (default): bins along X, percentiles of Y.  'y': bins along Y, percentiles
+                     of X.
+        profile_bins number of bins along the binned axis (default 100).
+        profile_mincnt  bins with fewer sources than this leave a gap in the line (default 10;
+                     use larger values for extreme percentiles).
+        profile_weight  column with the number of sources of each cell.  Default: `weight` when
+                     reduce='sum' (the counts), otherwise `cell_weight`.
+        profile_color, profile_lw   colour (default magenta) and width of the median line; the
+                     other percentiles are drawn dashed and 20 % thinner.
+        profile_kw   dict of matplotlib Line2D properties applied to all profile lines (it wins
+                     over the defaults, e.g. dict(alpha=.8, linestyle='-.')).
+        profile_legend  True / False; default: shown when there is more than one line.
+        return_profile  also return the profile as a dict of arrays (see below).
+
+        The profile is computed with the same area-weighted model as the image (see
+        densprofile_ds), over the whole data range of the other coordinate, and drawn in plotted
+        coordinates (so also correct on log10 axes: the percentile of log10(y) is log10 of the
+        percentile of y).
+
         Returns (fig, ax, H, extent); extent is in plotted coordinates (log10 on log10 axes).
+        With return_profile=True a fifth item is appended: {<binned column>: bin centres,
+        'n': sources per bin, '<other column>_p50': ..., '<other column>_p1': ..., ...}
+        (values in plotted coordinates, i.e. log10 on log10 axes; NaN in the gaps).
         """
         xs, ys, ws = (np.asarray(df[c], float) for c in (x, y, weight))
         cws = None if cell_weight is None else np.asarray(df[cell_weight], float)
@@ -1064,8 +1231,12 @@ class GaiaMagicDuck:
             fig, ax = plt.subplots(figsize=figsize, dpi=dpi, facecolor=facecolor)
         else:
             fig = ax.figure
-        cm = plt.get_cmap(cmap).copy()
-        cm.set_bad(alpha=0.0)
+        cm = plt.get_cmap(cmap)
+        if hasattr(cm, 'with_extremes'):                       # matplotlib >= 3.4
+            cm = cm.with_extremes(bad=(0.0, 0.0, 0.0, 0.0))    # masked bins are transparent
+        else:
+            cm = cm.copy()
+            cm.set_bad(alpha=0.0)
         im = ax.imshow(Hm, origin='lower', extent=ext, aspect='auto', cmap=cm, norm=nrm,
                        interpolation='antialiased')
         ax.set_xlim(ext[1], ext[0]) if invert_x else ax.set_xlim(ext[0], ext[1])
@@ -1088,6 +1259,50 @@ class GaiaMagicDuck:
         if grid:
             self._dens_grid(ax, grid, grid_kw, xlog10, ylog10)
 
+        # ---- percentile profile lines ----
+        prof_out = None
+        if profile is not None and profile is not False:
+            kind, _ = self._dens_parse_reduce(reduce)
+            if profile_weight is not None:
+                pw = np.asarray(df[profile_weight], float)
+            elif kind == 'sum':
+                pw = ws
+            elif cws is not None:
+                pw = cws
+            else:
+                raise ValueError("profile needs the number of sources of each cell: pass "
+                                 "profile_weight='<column>' (or cell_weight='<column>')")
+            if profile_axis not in ('x', 'y'):
+                raise ValueError("profile_axis must be 'x' or 'y'")
+            lim = (ext[0], ext[1]) if profile_axis == 'x' else (ext[2], ext[3])
+            cen, npb, Q, qs = self.densprofile_ds(xs, ys, pw, profile, xstep, ystep, lim=lim,
+                                                  bins=profile_bins, axis=profile_axis,
+                                                  min_count=profile_mincnt)
+            alias = {'lw': 'linewidth', 'ls': 'linestyle', 'c': 'color'}
+            user = {alias.get(k, k): v for k, v in (profile_kw or {}).items()}
+            lines = []
+            for q, row in zip(qs, Q):
+                is_med = abs(q - 0.5) < 1e-12
+                kw = dict(color=profile_color, linewidth=profile_lw if is_med else 0.8 * profile_lw,
+                          linestyle='-' if is_med else '--', solid_capstyle='round',
+                          dash_capstyle='round', zorder=4)
+                kw.update(user)
+                if 'path_effects' not in kw:                 # thin white halo: visible on any colour
+                    kw['path_effects'] = [pe.withStroke(linewidth=kw['linewidth'] + 2.0,
+                                                        foreground='white', alpha=0.6)]
+                px, py = (cen, row) if profile_axis == 'x' else (row, cen)
+                ln, = ax.plot(px, py, label=self._dens_qlabel(q), **kw)
+                lines.append(ln)
+            show_leg = len(qs) > 1 if profile_legend is None else bool(profile_legend)
+            if show_leg:
+                ax.legend(handles=lines, loc='best', framealpha=0.85, fontsize=9)
+            bname, oname = (x, y) if profile_axis == 'x' else (y, x)
+            prof_out = {bname: cen, 'n': npb}
+            for q, row in zip(qs, Q):
+                prof_out[f"{oname}_p{100.0 * q:g}"] = row
+
         if tofile is not None:
             fig.savefig(tofile, bbox_inches='tight', dpi=dpi, facecolor=facecolor)
+        if return_profile:
+            return fig, ax, H, ext, prof_out
         return fig, ax, H, ext
