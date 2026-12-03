@@ -3,10 +3,11 @@ Gaia "Magic Duck" for huge data tables.
 
 It should also be applicable to other astronomical catalogues
 or scientific data tables in general.
-It's based on a DuckDB persistent database file
-(or Parquet files) that must have been prepared beforehand.
+It relies on a DuckDB persistent database file
+(or Parquet files) that must have been prepared beforehand,
+but it also provides plotting tools to generate high-quality figures.
 
-Author: Jordi Portell i de Mora (jportell@icc.ub.edu)
+Author: Jordi Portell (DAPCOM / ICCUB)
 """
 
 
@@ -26,14 +27,14 @@ from scipy import sparse
 from scipy.ndimage import gaussian_filter
 import re
 from matplotlib.figure import Figure
-from matplotlib.ticker import AutoMinorLocator
+from matplotlib.ticker import AutoMinorLocator, MultipleLocator, NullLocator
 
 
 
 class GaiaMagicDuck:
     """
     Gaia "Magic Duck" for huge data tables.
-    Author: Jordi Portell (jportell@icc.ub.edu)
+    Author: Jordi Portell (DAPCOM / ICCUB)
 
     This class provides functions to easily query huge tables
     using DuckDB and then generate statistics, plots or skymaps.
@@ -44,6 +45,7 @@ class GaiaMagicDuck:
 
     Attributes
     ----------
+
     dbfile : str, optional
         String with the DuckDB filename (and full path) to be used.
         It can be "None", so that you can still use this package
@@ -51,13 +53,17 @@ class GaiaMagicDuck:
         That is, allowing you to just use plain SQL on whichever files
         or databases you may have.
         In that case, a NON-PERSISTENT in-memory database will be used.
+
     maintable : str, optional
         Main DB table to be used (e.g. 'gaia_source').
         It can also be "None" for no pre-configuration at all.
+
     threads : int, optional
         Number of threads to be used by DuckDB.
+
     maxram : str, optional
         Maximum RAM (e.g. "'16GB'", beware with the quotation marks) to be used by DuckDB.
+
     tmpdir : str, optional
         Path to the temporary folder to be used by DuckDB, useful
         for e.g. specifying a fast NVMe disk partition.
@@ -131,6 +137,15 @@ class GaiaMagicDuck:
         """
         Attach to an additional DuckDB file identifying it with 'alias'
         and describe the 'maintable' indicated (unless it's None).
+        
+        dbfile : str
+            Path and filename of the .duckdb to be attached
+        
+        alias : str
+            Alias to be given to the newly attached DB
+        
+        maintable : str
+            Name of the main table to be used from that DB
         """
         self.con.sql("attach '" + dbfile + "' as " + alias + "(READ_ONLY)")
         if maintable is not None:
@@ -636,6 +651,7 @@ class GaiaMagicDuck:
         Run a query (actually 2 queries) to get a density plot plus a running median.
         'cond' is a standard SQL condition, as in the 'query' function.
         It returns the density plot dataframe and the running-median dataframe, in this order.
+        DEPRECATED: Much better to just run a normal "group by" and then call plotdens()
         """
         # Construct first query (density plot)
         if (logx):
@@ -667,6 +683,7 @@ class GaiaMagicDuck:
                    xrange=None, yrange=None, xstep=None, ystep=None, cmap='turbo'):
         """
         Plot a density map plus its running median.
+        DEPRECATED: Much better to just run a normal "group by" and then call plotdens()
         """
         plt.figure(figsize=(12, 8))
         h = plt.hexbin(denmap[xname],denmap[yname],C=denmap['counts'], gridsize=400, cmap=cmap,\
@@ -841,9 +858,9 @@ class GaiaMagicDuck:
         return 'median' if abs(q - 0.5) < 1e-12 else f"{100.0 * q:g}%"
 
 
-    def densarray_ds(self, x, y, w, xstep=None, ystep=None, xlim=None, ylim=None,
-                     bins=(900, 600), binsize=None, smooth=0.0, density=False,
-                     reduce='sum', cell_weight=None, return_n=False):
+    def _densarray(self, x, y, w, xstep=None, ystep=None, xlim=None, ylim=None,
+                   bins=(900, 600), binsize=None, smooth=0.0, density=False,
+                   reduce='sum', cell_weight=None, return_n=False):
         """Area-weighted 2-D statistic of lattice data.
 
         x, y         coordinates (cell centres, on a lattice of spacing xstep/ystep).
@@ -965,8 +982,8 @@ class GaiaMagicDuck:
         return (H, extent, N) if return_n else (H, extent)
 
 
-    def densprofile_ds(self, x, y, w, quantiles=(0.5,), xstep=None, ystep=None, lim=None,
-                       bins=100, binsize=None, axis='x', min_count=10):
+    def _densprofile(self, x, y, w, quantiles=(0.5,), xstep=None, ystep=None, lim=None,
+                    bins=100, binsize=None, axis='x', min_count=10):
         """Percentile profile of lattice data.
 
         axis='x' (default): for each bin along X, the quantiles of the distribution of Y over *all*
@@ -993,8 +1010,8 @@ class GaiaMagicDuck:
         if axis not in ('x', 'y'):
             raise ValueError("axis must be 'x' or 'y'")
         if axis == 'y':                                    # same computation, roles swapped
-            return self.densprofile_ds(y, x, w, quantiles, ystep, xstep, lim, bins, binsize, 'x',
-                                       min_count)
+            return self._densprofile(y, x, w, quantiles, ystep, xstep, lim, bins, binsize, 'x',
+                                     min_count)
         qs = self._dens_parse_quantiles(quantiles)
         x = np.asarray(x, float); y = np.asarray(y, float); w = np.asarray(w, float)
         ok = np.isfinite(x) & np.isfinite(y) & np.isfinite(w)
@@ -1078,12 +1095,107 @@ class GaiaMagicDuck:
 
 
     @staticmethod
-    def _dens_log10_ticks(ax, which, lo, hi, labels='sci'):
-        """Tick an axis whose coordinate is log10(v) with 10^k major / 2..9 x 10^k minor ticks.
+    def _dens_check_step(step, name):
+        """Validate a tick step: None or a positive number."""
+        if step is None:
+            return None
+        try:
+            s = float(step)
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} must be a positive number (got {step!r})") from None
+        if not np.isfinite(s) or s <= 0:
+            raise ValueError(f"{name} must be a positive number (got {step!r})")
+        return s
 
-        Uses matplotlib's own log locator / formatter (evaluated on a throw-away log axis of the
-        same size), so the result matches what a native log axis would show.
+
+    @staticmethod
+    def _dens_check_minor(minor, name):
+        """Validate a minor-tick setting: None / True (automatic), False (none) or an int >= 2."""
+        if minor is None or minor is True:
+            return None
+        if minor is False:
+            return False
+        if isinstance(minor, (int, np.integer)) and not isinstance(minor, bool) and minor >= 2:
+            return int(minor)
+        raise ValueError(f"{name} must be None, False or an integer >= 2 (number of minor "
+                         f"intervals per major tick); got {minor!r}")
+
+
+    @staticmethod
+    def _dens_log10_label(p, mode='sci'):
+        """Label of the tick at log10 coordinate p: 10^k, m x 10^k (or plain numbers)."""
+        v = 10.0 ** p
+        if mode == 'plain' and 1e-4 <= v < 1e6:
+            return f"{float(f'{v:.3g}'):g}"
+        k = int(round(p))
+        if abs(p - k) < 1e-9:
+            return rf"$\mathdefault{{10^{{{k}}}}}$"
+        e = int(np.floor(p))
+        m = 10.0 ** (p - e)
+        return rf"$\mathdefault{{{m:.3g}\times10^{{{e}}}}}$"
+
+
+    @staticmethod
+    def _dens_linear_ticks(ax, which, lo, hi, step=None, minor=None):
+        """Linear axis: one major tick every `step` (at multiples of it); minor subdivisions."""
+        axis = ax.xaxis if which == 'x' else ax.yaxis
+        if step is not None:
+            if abs(hi - lo) / step > 1000:
+                raise ValueError(f"{which}tick_step={step:g} would give more than 1000 ticks over "
+                                 f"the range {lo:g} .. {hi:g}")
+            axis.set_major_locator(MultipleLocator(step))
+        if minor is False:
+            axis.set_minor_locator(NullLocator())
+        elif minor is not None:
+            axis.set_minor_locator(AutoMinorLocator(minor))
+
+
+    @classmethod
+    def _dens_log10_ticks(cls, ax, which, lo, hi, labels='sci', step=None, minor=None):
+        """Tick an axis whose coordinate is log10(v).
+
+        step=None: 10^k major / 2..9 x 10^k minor ticks, taken from matplotlib's own log locator /
+        formatter (evaluated on a throw-away log axis of the same size), so the result matches
+        what a native log axis would show.
+        step=X: one major tick every 10^X, i.e. every X decades, at multiples of X (X=1: every
+        decade, X=2: 10^0, 10^2, 10^4 ...; X=0.5: 1, 3.16, 10, 31.6 ...).
+        minor: None = automatic, False = none, int n = n equal subdivisions (in log10) of each
+        major interval.  Automatic minors: the 2..9 x 10^k pattern for X=1, one per decade for
+        integer X > 1, none for X < 1.  An int `minor` without `step` implies step=1.
         """
+        setter = ax.set_xticks if which == 'x' else ax.set_yticks
+        tol = 1e-9 * max(1.0, abs(hi - lo))
+        if step is None and minor not in (None, False):
+            step = 1.0
+        if step is not None:
+            X = float(step)
+            if abs(hi - lo) / X > 1000:
+                raise ValueError(f"{which}tick_step={X:g} would give more than 1000 ticks")
+            k0, k1 = int(np.ceil((lo - tol) / X)), int(np.floor((hi + tol) / X))
+            pos_M = X * np.arange(k0, k1 + 1)
+            lab_M = [cls._dens_log10_label(p, labels) for p in pos_M]
+
+            def subdivide(n):
+                ks = np.arange(int(np.floor(lo / X)) - 1, int(np.ceil(hi / X)) + 2)
+                return ((ks[:, None] + np.arange(1, n)[None, :] / n) * X).ravel()
+
+            if minor is False:
+                pos_m = np.array([])
+            elif minor is None:
+                if abs(X - 1.0) < 1e-9:
+                    ks = np.arange(int(np.floor(lo)) - 1, int(np.ceil(hi)) + 2)
+                    pos_m = (ks[:, None] + np.log10(np.arange(2, 10))[None, :]).ravel()
+                elif X > 1.0:
+                    pos_m = subdivide(int(round(X)) if abs(X - round(X)) < 1e-9 else 5)
+                else:
+                    pos_m = np.array([])
+            else:
+                pos_m = subdivide(minor)
+            pos_m = pos_m[(pos_m >= lo - tol) & (pos_m <= hi + tol)]
+            setter(pos_M, labels=lab_M)
+            setter(pos_m, labels=[''] * len(pos_m), minor=True)
+            return
+
         fig = ax.figure
         tmp = Figure(figsize=fig.get_size_inches(), dpi=fig.dpi)
         axt = tmp.add_axes(ax.get_position())
@@ -1091,7 +1203,6 @@ class GaiaMagicDuck:
             axt.set_xscale('log'); axt.set_xlim(10.0 ** lo, 10.0 ** hi); axis_t = axt.xaxis
         else:
             axt.set_yscale('log'); axt.set_ylim(10.0 ** lo, 10.0 ** hi); axis_t = axt.yaxis
-        tol = 1e-9 * max(1.0, abs(hi - lo))
         out = []
         for loc, fmt in ((axis_t.get_major_locator(), axis_t.get_major_formatter()),
                          (axis_t.get_minor_locator(), axis_t.get_minor_formatter())):
@@ -1104,22 +1215,27 @@ class GaiaMagicDuck:
                 labs = [(f"{v:g}" if (l and 1e-4 <= v < 1e6) else l) for v, l in zip(vals, labs)]
             out.append((np.log10(vals), list(labs)))
         (pos_M, lab_M), (pos_m, lab_m) = out
-        setter = ax.set_xticks if which == 'x' else ax.set_yticks
+        if minor is False:
+            pos_m, lab_m = [], []
         setter(pos_M, labels=lab_M)
         setter(pos_m, labels=lab_m, minor=True)
 
 
     @staticmethod
-    def _dens_grid(ax, grid, grid_kw, xlog10, ylog10):
-        """Grid lines on top of the image: True = major, 'both' = major + minor."""
+    def _dens_grid(ax, grid, grid_kw, xlog10, ylog10, xminor=None, yminor=None):
+        """Grid lines on top of the image: True = major, 'both' = major + minor.
+
+        Linear axes get automatic minor ticks for the minor grid unless the minor ticks were set
+        explicitly (xminor / yminor); log10 axes already carry their own minor ticks.
+        """
         gk = dict(color='0.15', alpha=0.35, linewidth=0.6)
         gk.update(grid_kw or {})
         ax.set_axisbelow(False)                      # draw the grid on top of the image
         ax.grid(True, which='major', **gk)
         if grid == 'both':
-            if not xlog10:
+            if not xlog10 and xminor is None:
                 ax.xaxis.set_minor_locator(AutoMinorLocator())
-            if not ylog10:
+            if not ylog10 and yminor is None:
                 ax.yaxis.set_minor_locator(AutoMinorLocator())
             mk = dict(gk)
             mk['alpha'] = gk.get('alpha', 0.35) * 0.5
@@ -1137,12 +1253,13 @@ class GaiaMagicDuck:
                  grid=False, grid_kw=None, log_labels='sci',
                  profile=None, profile_axis='x', profile_bins=100, profile_mincnt=10,
                  profile_weight=None, profile_color='magenta', profile_lw=2.0,
-                 profile_kw=None, profile_legend=None, return_profile=False):
+                 profile_kw=None, profile_legend=None, return_profile=False,
+                 xtick_step=None, ytick_step=None, xminor=None, yminor=None):
         """Density plot of a DuckDB-style lattice histogram (columns x, y, weight).
 
         weight       column with the value of each cell (counts for reduce='sum').
         reduce       'sum' (default) | 'mean' | 'median' | 'min' | 'max' | 'std' | 'qNN' (e.g.
-                     'q90'), or the numpy functions np.sum, np.mean, ...  See densarray_ds.
+                     'q90'), or the numpy functions np.sum, np.mean, ...  See _densarray.
         cell_weight  column with per-cell weights (e.g. the number of sources) used by mean / std /
                      median / qNN.  None = every occupied cell counts equally (like hexbin).
         xlog10,      the column holds log10(value): the axis is shown in the original values with
@@ -1150,6 +1267,16 @@ class GaiaMagicDuck:
                      ystep / binsize are in log10 units (dex), because the bins are uniform in
                      log10.  Extra artists added to `ax` must use log10 coordinates.
         log_labels   'sci' (10^k, 2x10^k ...) or 'plain' (0.1, 1, 10, 100 ...) tick labels.
+        xtick_step,  tick spacing: one major tick every N (at multiples of N), in plotted units.
+        ytick_step   On log10 axes N is in dex, i.e. "one tick every 10^N": 1 = every decade
+                     (10^0, 10^1, ...), 2 = every two decades (10^0, 10^2, ...), 0.5 = 1, 3.16, 10,
+                     31.6 ...  None = matplotlib's automatic ticks.
+        xminor,      minor ticks: None = automatic, False = none, or an integer n >= 2 = n equal
+        yminor       subdivisions of each major interval (on log10 axes the subdivisions are
+                     equal in log10; an integer without *tick_step implies one major tick per
+                     decade).  Automatic minors on log10 axes: 2..9 x 10^k for a step of 1, one per
+                     decade for an integer step > 1, none for a step < 1.  With grid='both' the
+                     minor ticks also get grid lines.
         grid         False | True (major grid lines) | 'both' (major + minor grid lines).
         grid_kw      dict of matplotlib line properties for the grid (colour, alpha, linewidth, ...).
         norm         'log' | 'linear' | 'sqrt' | 'cbrt'.
@@ -1182,7 +1309,7 @@ class GaiaMagicDuck:
         return_profile  also return the profile as a dict of arrays (see below).
 
         The profile is computed with the same area-weighted model as the image (see
-        densprofile_ds), over the whole data range of the other coordinate, and drawn in plotted
+        _densprofile), over the whole data range of the other coordinate, and drawn in plotted
         coordinates (so also correct on log10 axes: the percentile of log10(y) is log10 of the
         percentile of y).
 
@@ -1191,6 +1318,10 @@ class GaiaMagicDuck:
         'n': sources per bin, '<other column>_p50': ..., '<other column>_p1': ..., ...}
         (values in plotted coordinates, i.e. log10 on log10 axes; NaN in the gaps).
         """
+        xts = self._dens_check_step(xtick_step, 'xtick_step')       # fail early on bad tick settings
+        yts = self._dens_check_step(ytick_step, 'ytick_step')
+        xmin = self._dens_check_minor(xminor, 'xminor')
+        ymin = self._dens_check_minor(yminor, 'yminor')
         xs, ys, ws = (np.asarray(df[c], float) for c in (x, y, weight))
         cws = None if cell_weight is None else np.asarray(df[cell_weight], float)
 
@@ -1205,7 +1336,7 @@ class GaiaMagicDuck:
 
         if bins is None and binsize is None:
             bins = (max(100, int(figsize[0] * dpi * 0.8)), max(100, int(figsize[1] * dpi * 0.8)))
-        H, ext, N = self.densarray_ds(xs, ys, ws, xstep, ystep, xlim_p, ylim_p, bins or (900, 600),
+        H, ext, N = self._densarray(xs, ys, ws, xstep, ystep, xlim_p, ylim_p, bins or (900, 600),
                                       binsize, smooth, density, reduce=reduce, cell_weight=cws,
                                       return_n=True)
 
@@ -1252,12 +1383,18 @@ class GaiaMagicDuck:
             cbar.set_label(clabel)
 
         # ticks must be set after the colorbar has taken its space (tick density depends on axes size)
+        xr = (min(ext[0], ext[1]), max(ext[0], ext[1]))
+        yr = (min(ext[2], ext[3]), max(ext[2], ext[3]))
         if xlog10:
-            self._dens_log10_ticks(ax, 'x', min(ext[0], ext[1]), max(ext[0], ext[1]), log_labels)
+            self._dens_log10_ticks(ax, 'x', xr[0], xr[1], log_labels, xts, xmin)
+        elif xts is not None or xmin is not None:
+            self._dens_linear_ticks(ax, 'x', xr[0], xr[1], xts, xmin)
         if ylog10:
-            self._dens_log10_ticks(ax, 'y', min(ext[2], ext[3]), max(ext[2], ext[3]), log_labels)
+            self._dens_log10_ticks(ax, 'y', yr[0], yr[1], log_labels, yts, ymin)
+        elif yts is not None or ymin is not None:
+            self._dens_linear_ticks(ax, 'y', yr[0], yr[1], yts, ymin)
         if grid:
-            self._dens_grid(ax, grid, grid_kw, xlog10, ylog10)
+            self._dens_grid(ax, grid, grid_kw, xlog10, ylog10, xmin, ymin)
 
         # ---- percentile profile lines ----
         prof_out = None
@@ -1275,9 +1412,9 @@ class GaiaMagicDuck:
             if profile_axis not in ('x', 'y'):
                 raise ValueError("profile_axis must be 'x' or 'y'")
             lim = (ext[0], ext[1]) if profile_axis == 'x' else (ext[2], ext[3])
-            cen, npb, Q, qs = self.densprofile_ds(xs, ys, pw, profile, xstep, ystep, lim=lim,
-                                                  bins=profile_bins, axis=profile_axis,
-                                                  min_count=profile_mincnt)
+            cen, npb, Q, qs = self._densprofile(xs, ys, pw, profile, xstep, ystep, lim=lim,
+                                                bins=profile_bins, axis=profile_axis,
+                                                min_count=profile_mincnt)
             alias = {'lw': 'linewidth', 'ls': 'linestyle', 'c': 'color'}
             user = {alias.get(k, k): v for k, v in (profile_kw or {}).items()}
             lines = []
