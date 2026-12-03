@@ -125,6 +125,7 @@ class GaiaMagicDuck:
         to a Hive-partitioned set of Parquet files).
         In this way, you'll be able to use e.g. qget() or qskymap() on that.
         It displays the columns in the file(s) found.
+    
         path : str
             Path and filename of your Parquet file, or
             path and base directory name containing your Hive-partitioned Parquet files.
@@ -278,7 +279,6 @@ class GaiaMagicDuck:
 
     @staticmethod
     def _frame_name(frame):
-        """Check the validity of the skymap frame provided"""
         f = str(frame).lower()
         if f in ('icrs', 'equatorial', 'eq', 'radec'):
             return 'icrs'
@@ -423,7 +423,7 @@ class GaiaMagicDuck:
         return data.reshape(H, W), (nin / (ss * ss)).reshape(H, W)
 
 
-    # Per-area units allowed
+    # --------------------------------------------------------------- per-area units
     _AREA_LABELS = {'deg2': 'deg$^2$', 'arcmin2': 'arcmin$^2$', 'arcsec2': 'arcsec$^2$', 'sr': 'sr'}
     _SR_TO_UNIT = {'deg2': (180.0 / np.pi) ** 2, 'arcmin2': (180.0 * 60.0 / np.pi) ** 2,
                    'arcsec2': (180.0 * 3600.0 / np.pi) ** 2, 'sr': 1.0}
@@ -446,9 +446,147 @@ class GaiaMagicDuck:
         return area_sr * cls._SR_TO_UNIT[unit]
 
 
-    # skymap graticule
+    @staticmethod
+    def _make_norm(data, binscale, cmin, cmax):
+        """Colour normalisation shared by the image and the colour bar. Returns (norm, cmin, cmax)."""
+        finite = data[np.isfinite(data)]
+        if binscale == 'log':
+            finite = finite[finite > 0]
+        if cmin is None:
+            cmin = finite.min() if finite.size else (1.0 if binscale == 'log' else 0.0)
+        if cmax is None:
+            cmax = finite.max() if finite.size else cmin + 1.0
+        if cmax <= cmin:
+            cmax = cmin * 1.01 if cmin > 0 else cmin + 1.0
+        if binscale == 'log':
+            norm = mcolors.LogNorm(vmin=cmin, vmax=cmax)
+        elif binscale == 'sqrt':
+            norm = mcolors.PowerNorm(0.5, vmin=cmin, vmax=cmax)
+        elif binscale == 'cbrt':
+            norm = mcolors.PowerNorm(1. / 3., vmin=cmin, vmax=cmax)
+        else:
+            norm = mcolors.Normalize(vmin=cmin, vmax=cmax)
+        return norm, cmin, cmax
+
+
+    # ----------------------------------------------- colour ("sky-realistic") mode
+    _HUE_MAPS = ('hsv', 'stellar')
+    # anchors (position 0..1 from blue to red, linear-RGB-ish colour) for hue_map='stellar'
+    _STELLAR_T = np.array([0.0, 0.30, 0.50, 0.72, 1.0])
+    _STELLAR_RGB = np.array([[0.35, 0.55, 1.00],      # blue
+                             [0.80, 0.88, 1.00],      # blue-white
+                             [1.00, 0.96, 0.82],      # yellow-white
+                             [1.00, 0.76, 0.38],      # orange
+                             [1.00, 0.38, 0.22]])     # red
+
+
+    @staticmethod
+    def _aggregate_hpix_multi(hpix, channels, shift):
+        """Degrade nested HEALPix indices by `shift` bits and SUM every channel.
+
+        channels: list of 1-D arrays (same length as hpix).  Returns (sorted keys, (n_keys, m) sums).
+        """
+        hpix = np.asarray(hpix, dtype=np.int64)
+        ok = (hpix >= 0) & np.isfinite(channels[0])
+        if not ok.any():
+            raise ValueError("No finite data to plot")
+        df = pd.DataFrame({f'c{i}': np.asarray(c, float)[ok] for i, c in enumerate(channels)})
+        df['k'] = hpix[ok] >> shift
+        res = df.groupby('k', sort=True).sum()
+        return res.index.to_numpy(np.int64), res.to_numpy(float)
+
+
+    def _render_skymap_multi(self, keys, valmat, nside, frame, rot_rad, W, H, ss):
+        """Like _render_skymap(redfunc='sum') but for several channels at once (one projection pass).
+
+        valmat is (n_keys, m); column 0 must be finite wherever a cell exists (it defines coverage).
+        Returns (data (m, H, W), coverage (H, W)); data is NaN where there is no cell.
+        Channel 0 is the per-output-pixel total, exactly as in 'sum'.
+        """
+        Minv = self._frame_matrix(frame).T
+        dx, dy = 4.0 / W, 2.0 / H
+        xc = -2.0 + (np.arange(W) + 0.5) * dx
+        yc = 1.0 - (np.arange(H) + 0.5) * dy
+        offs = (np.arange(ss) + 0.5) / ss - 0.5
+        n, m = H * W, valmat.shape[1]
+        tot, nhit, nin = np.zeros((n, m)), np.zeros(n), np.zeros(n)
+
+        npix_agg = 12 * nside * nside
+        table = None
+        if npix_agg <= 128_000_000:                  # dense pixel -> row table (int32, <= 0.5 GB)
+            table = np.full(npix_agg, -1, dtype=np.int32)
+            table[keys] = np.arange(keys.size, dtype=np.int32)
+
+        for oy in offs:
+            for ox in offs:
+                X, Y = np.meshgrid(xc + ox * dx, yc + oy * dy)
+                inside, lon, lat = self._hammer_inverse(X.ravel(), Y.ravel())
+                idx = np.flatnonzero(inside)
+                lam = -lon[idx] - rot_rad
+                cl = np.cos(lat[idx])
+                vm = np.vstack([cl * np.cos(lam), cl * np.sin(lam), np.sin(lat[idx])])
+                pix = hp.vec2pix(nside, *(Minv @ vm), nest=True)
+                if table is not None:
+                    rows = table[pix]
+                else:
+                    pos = np.minimum(np.searchsorted(keys, pix), keys.size - 1)
+                    rows = np.where(keys[pos] == pix, pos, -1)
+                hit = rows >= 0
+                nin[idx] += 1
+                ii = idx[hit]
+                nhit[ii] += 1
+                tot[ii] += valmat[rows[hit]]
+
+        n_inside_full = 2.0 * np.pi / (dx * dy)
+        cells_per_pixel = 12.0 * nside ** 2 / n_inside_full
+        with np.errstate(invalid='ignore', divide='ignore'):
+            data = tot / np.maximum(nin, 1)[:, None] * cells_per_pixel
+        data[nhit == 0] = np.nan
+        return data.T.reshape(m, H, W), (nin / (ss * ss)).reshape(H, W)
+
+
+    @classmethod
+    def _stellar_rgb(cls, u):
+        return np.stack([np.interp(u, cls._STELLAR_T, cls._STELLAR_RGB[:, j]) for j in range(3)], axis=-1)
+
+
+    @classmethod
+    def _colour_rgb(cls, t, mag, col, mag_range, mag_floor, col_range, saturation, hue_map, hue_range):
+        """Map (brightness t in [0,1], mean magnitude, mean colour) to RGB.
+
+        Value = t * (1 - (1-mag_floor) * clip((mag-m0)/(m1-m0), 0, 1))      (bright -> x1, faint -> x mag_floor)
+        Saturation = `saturation` (0 where the colour is unknown, i.e. grey)
+        Hue: 'hsv'     -> linear in HSV between hue_range[0] (at col_range[0]) and hue_range[1] (at col_range[1])
+             'stellar' -> colour interpolated blue -> white -> yellow -> orange -> red, with the saturation
+                          applied as a mix towards white.
+        """
+        m0, m1 = mag_range
+        c0, c1 = col_range
+        with np.errstate(invalid='ignore', divide='ignore'):
+            fm = 1.0 - (1.0 - mag_floor) * np.clip((mag - m0) / (m1 - m0), 0.0, 1.0)
+            u = np.clip((col - c0) / (c1 - c0), 0.0, 1.0)
+        fm = np.where(np.isfinite(mag), fm, 1.0)
+        known = np.isfinite(col)
+        u = np.where(known, u, 0.0)
+        V = np.clip(t, 0.0, 1.0) * fm
+        S = np.where(known, saturation, 0.0)
+        if hue_map == 'hsv':
+            Hh = (hue_range[0] + (hue_range[1] - hue_range[0]) * u) % 1.0
+            rgb = mcolors.hsv_to_rgb(np.stack([Hh, S, V], axis=-1))
+        else:
+            c = cls._stellar_rgb(u)
+            rgb = V[..., None] * ((1.0 - S[..., None]) + S[..., None] * c)
+        return np.clip(rgb, 0.0, 1.0)
+
+
+    @staticmethod
+    def _is_dark(colour):
+        r, g, b = mcolors.to_rgb(colour)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5
+
+
     def _draw_graticule(self, ax, map_frame, grid_frame, rot_rad, step, labels,
-                        color, alpha, lw, fontsize):
+                        color, alpha, lw, fontsize, text_color='k', halo_color='white'):
         R = self._frame_matrix(map_frame) @ self._frame_matrix(grid_frame).T
         same = self._frame_name(map_frame) == self._frame_name(grid_frame)
 
@@ -481,18 +619,18 @@ class GaiaMagicDuck:
                              zorder=4))
 
         if labels and same:
-            halo = [pe.withStroke(linewidth=2.0, foreground='white')]
+            halo = [pe.withStroke(linewidth=2.0, foreground=halo_color)]
             for m_ in meridians:
                 lon, x, y = project(np.radians(m_), 0.0)
                 if abs(lon[0]) > np.radians(175):
                     continue
                 ax.text(x[0], y[0] + 0.015, f"{m_:g}°", fontsize=fontsize, ha='center', va='bottom',
-                        color='k', path_effects=halo, zorder=5)
+                        color=text_color, path_effects=halo, zorder=5)
             for p_ in np.concatenate([parallels]):
                 lat = np.radians(p_)
                 txt = "0°" if p_ == 0 else f"{p_:+g}°"
                 ax.text(-2 * np.cos(lat) - 0.03, np.sin(lat), txt, fontsize=fontsize,
-                        ha='right', va='center', color='k', zorder=5)
+                        ha='right', va='center', color=text_color, zorder=5)
 
 
     def plotsky(self, radec, pmap, redfunc='sum', binscale='linear',
@@ -501,7 +639,10 @@ class GaiaMagicDuck:
                 raster_width=None, fig_scale=0.75,
                 grid_step=30, grid_labels=True, grid_color='k', grid_alpha=0.35, grid_lw=0.6,
                 dpi=150, supersample=3, cells_per_pixel=4, nodata_color='none',
-                hplev=None, return_fig=False, per_area=False, area_unit='deg2'):
+                hplev=None, return_fig=False, per_area=False, area_unit='deg2',
+                medmag=None, medcol=None, mag_range=(0.0, 23.0), mag_floor=0.5,
+                col_range=(1.0, 2.0), saturation=0.6, hue_map='hsv', hue_range=(0.62, 0.0),
+                colabel='colour', facecolor=None):
         """All-sky Hammer-Aitoff map from HEALPix (or ra/dec) data.
 
         radec        DataFrame with column 'hpix' (nested HEALPix index at level `hplev`) when
@@ -527,11 +668,47 @@ class GaiaMagicDuck:
                      is only meaningful for extensive quantities (counts, flux), not for e.g. a mean
                      magnitude.  Note that cells missing from the data are skipped, not counted as 0.
         area_unit    'deg2' | 'arcmin2' | 'arcsec2' | 'sr'.
+
+        Colour ("sky-realistic") mode -- enabled by giving BOTH medmag and medcol
+        ---------------------------------------------------------------------------
+        pmap is then the number of sources per row (summed per pixel, as redfunc='sum'; redfunc is
+        ignored), and the map is painted in HSV:
+            Value      = norm(counts) x f(mag),  where norm follows binscale/cmin/cmax and f goes from 1 at
+                         mag_range[0] down to `mag_floor` at mag_range[1] (e.g. 0.5 = at most halve the value).
+            Saturation = `saturation` (fixed; grey where a cell has no colour).
+            Hue        = the colour, mapped from col_range (blue end .. red end) onto hue_range (hue_map='hsv',
+                         HSV hues in 0..1, 0.62 = blue, 0 = red; linear in HSV, so it passes through green),
+                         or onto a blue-white-yellow-orange-red ramp (hue_map='stellar', no green).
+        medmag, medcol  one value per row of `radec` (e.g. the median G magnitude and the median pseudocolour of
+                         the sources in that HEALPix cell).  When several cells fall in one output pixel they are
+                         combined weighted by their counts.  NaN = unknown (magnitude: no dimming; colour: grey).
+        mag_range, mag_floor, col_range, saturation, hue_map, hue_range   see above.
+        colabel      label of the second (hue) colour bar; clabel labels the counts (brightness) bar.
+        facecolor    figure background; default 'black' in colour mode and 'white' otherwise (text, colour bars and
+                     the graticule adapt to a dark background).
         """
         if redfunc not in self._REDUCTIONS:
             raise ValueError(f"redfunc must be one of {self._REDUCTIONS}")
         if binscale not in self._SCALES:
             raise ValueError(f"binscale must be one of {self._SCALES}")
+
+        colour_mode = medmag is not None or medcol is not None
+        if colour_mode:
+            if medmag is None or medcol is None:
+                raise ValueError("colour mode needs both medmag and medcol")
+            if redfunc != 'sum':
+                warnings.warn("colour mode always sums the counts: redfunc is ignored")
+            if hue_map not in self._HUE_MAPS:
+                raise ValueError(f"hue_map must be one of {self._HUE_MAPS}")
+            if not (mag_range[1] > mag_range[0]) or not (col_range[1] > col_range[0]):
+                raise ValueError("mag_range and col_range must be increasing (low, high)")
+            if not 0.0 <= mag_floor <= 1.0 or not 0.0 <= saturation <= 1.0:
+                raise ValueError("mag_floor and saturation must lie in [0, 1]")
+        fc = facecolor if facecolor is not None else ('black' if colour_mode else 'white')
+        dark = self._is_dark(fc)
+        fg = 'white' if dark else 'black'
+        if dark and grid_color == 'k':
+            grid_color = 'w'
 
         if doecliptic:
             frame = 'ecliptic'
@@ -574,50 +751,62 @@ class GaiaMagicDuck:
         if hpix.shape != values.shape:
             raise ValueError("radec and pmap must have the same length")
         nside = 2 ** lev
-        keys, vals = self._aggregate_hpix(hpix, values, shift, redfunc)
 
-        data, cover = self._render_skymap(keys, vals, nside, frame, rot_rad, redfunc, W, H, ss)
+        if colour_mode:
+            mm = np.asarray(medmag, dtype=float).ravel()
+            mc = np.asarray(medcol, dtype=float).ravel()
+            if mm.shape != values.shape or mc.shape != values.shape:
+                raise ValueError("radec, pmap, medmag and medcol must have the same length")
+            fin_m, fin_c = np.isfinite(mm), np.isfinite(mc)
+            # sums of counts, counts*mag, weight of the mag, counts*colour, weight of the colour
+            chans = [values, np.where(fin_m, values * np.where(fin_m, mm, 0.0), 0.0), np.where(fin_m, values, 0.0),
+                     np.where(fin_c, values * np.where(fin_c, mc, 0.0), 0.0), np.where(fin_c, values, 0.0)]
+            keys, vmat = self._aggregate_hpix_multi(hpix, chans, shift)
+            arr, cover = self._render_skymap_multi(keys, vmat, nside, frame, rot_rad, W, H, ss)
+            data = arr[0]
+            with np.errstate(invalid='ignore', divide='ignore'):
+                mag_img = np.where(arr[2] > 0, arr[1] / arr[2], np.nan)
+                col_img = np.where(arr[4] > 0, arr[3] / arr[4], np.nan)
+            redfunc = 'sum'
+        else:
+            keys, vals = self._aggregate_hpix(hpix, values, shift, redfunc)
+            data, cover = self._render_skymap(keys, vals, nside, frame, rot_rad, redfunc, W, H, ss)
 
         if per_area:
             data = data / self._area_divisor(redfunc, lev_ref, n_inside_full, area_unit)
             if clabel is not None:
                 clabel = f"{clabel} [per {self._AREA_LABELS[area_unit]}]"
+            elif colour_mode:
+                clabel = f"counts [per {self._AREA_LABELS[area_unit]}]"
 
         # ---- colour scale ----
-        finite = data[np.isfinite(data)]
-        if binscale == 'log':
-            finite = finite[finite > 0]
-        if cmin is None:
-            cmin = finite.min() if finite.size else (1.0 if binscale == 'log' else 0.0)
-        if cmax is None:
-            cmax = finite.max() if finite.size else cmin + 1.0
-        if cmax <= cmin:
-            cmax = cmin * 1.01 if cmin > 0 else cmin + 1.0
-        if binscale == 'log':
-            norm = mcolors.LogNorm(vmin=cmin, vmax=cmax)
-        elif binscale == 'sqrt':
-            norm = mcolors.PowerNorm(0.5, vmin=cmin, vmax=cmax)
-        elif binscale == 'cbrt':
-            norm = mcolors.PowerNorm(1. / 3., vmin=cmin, vmax=cmax)
-        else:
-            norm = mcolors.Normalize(vmin=cmin, vmax=cmax)
+        norm, cmin, cmax = self._make_norm(data, binscale, cmin, cmax)
 
-        final_cmap = plt.get_cmap(cmap).copy()
-        final_cmap.set_bad(nodata_color)
-        masked = np.ma.masked_invalid(data)
-        if binscale == 'log':
-            masked = np.ma.masked_where(data <= 0, masked)
-        rgba = final_cmap(norm(masked))
-        rgba[..., 3] = rgba[..., 3] * cover          # anti-aliased ellipse edge
+        if colour_mode:
+            good = np.isfinite(data) & (data > 0)
+            t = np.zeros(data.shape)
+            t[good] = np.ma.filled(norm(data[good]), 0.0)
+            rgb = self._colour_rgb(t, mag_img, col_img, mag_range, mag_floor, col_range, saturation,
+                                   hue_map, hue_range)
+            rgba = np.dstack([rgb, cover])          # no data -> black, anti-aliased ellipse edge
+        else:
+            final_cmap = plt.get_cmap(cmap).copy()
+            final_cmap.set_bad(nodata_color)
+            masked = np.ma.masked_invalid(data)
+            if binscale == 'log':
+                masked = np.ma.masked_where(data <= 0, masked)
+            rgba = final_cmap(norm(masked))
+            rgba[..., 3] = rgba[..., 3] * cover      # anti-aliased ellipse edge
 
         # ---- figure ----
-        fig, ax = plt.subplots(figsize=(fig_width, fig_height), dpi=dpi, facecolor='white')
+        fig, ax = plt.subplots(figsize=(fig_width, fig_height), dpi=dpi, facecolor=fc)
         ax.imshow(rgba, extent=(-2, 2, -1, 1), origin='upper', interpolation='antialiased',
                   aspect='equal', zorder=1)
         if grid:
             gframe = frame if grid is True else self._frame_name(grid)
             self._draw_graticule(ax, frame, gframe, rot_rad, grid_step, grid_labels,
-                                 grid_color, grid_alpha, grid_lw, fontsize=max(6.0, 10.0 * fig_scale))
+                                 grid_color, grid_alpha, grid_lw, fontsize=max(6.0, 10.0 * fig_scale),
+                                 text_color=fg, halo_color=fc)
             ax.set_xlim(-2.2, 2.05)
             ax.set_ylim(-1.05, 1.05)
         else:
@@ -625,19 +814,34 @@ class GaiaMagicDuck:
             ax.set_ylim(-1.0, 1.0)
         ax.set_axis_off()
         if title is not None:
-            ax.set_title(title, color='black', fontsize=max(18.0, 14.0 * fig_scale))
+            ax.set_title(title, color=fg, fontsize=14)  # TODO adjust font size depending on fig width
 
-        if clabel is not None:
+        if colour_mode:
+            # two vertical bars next to the map: brightness (counts, grey ramp) and colour (hue ramp at V=1)
+            ramp = np.linspace(0.0, 1.0, 256)
+            hue_rgb = self._colour_rgb(np.ones(256), np.full(256, np.nan), col_range[0] + ramp * (col_range[1] - col_range[0]),
+                                       mag_range, mag_floor, col_range, saturation, hue_map, hue_range)
+            hue_cmap = mcolors.ListedColormap(hue_rgb)
+            for pos, sm, lab in (([1.03, 0.12, 0.018, 0.76], plt.cm.ScalarMappable(cmap='gray', norm=norm), clabel or 'counts'),
+                                 ([1.15, 0.12, 0.018, 0.76],
+                                  plt.cm.ScalarMappable(cmap=hue_cmap, norm=mcolors.Normalize(*col_range)), colabel)):
+                cax = ax.inset_axes(pos)
+                sm.set_array([])
+                cb = fig.colorbar(sm, cax=cax)
+                cb.set_label(lab, color=fg)
+                cb.outline.set_edgecolor(fg)
+                cax.tick_params(colors=fg, which='both')
+        elif clabel is not None:
             sm = plt.cm.ScalarMappable(cmap=final_cmap, norm=norm)
             sm.set_array([])
             cbar = fig.colorbar(sm, ax=ax, orientation="vertical", fraction=0.023, pad=0.03)
-            cbar.set_label(clabel, color='black')
-            plt.setp(plt.getp(cbar.ax.axes, 'yticklabels'), color='black')
+            cbar.set_label(clabel, color=fg)
+            plt.setp(plt.getp(cbar.ax.axes, 'yticklabels'), color=fg)
 
         fig.tight_layout(pad=0)
 
         if tofile is not None:
-            fig.savefig(tofile, bbox_inches='tight', pad_inches=0.1, dpi=dpi, facecolor='white')
+            fig.savefig(tofile, bbox_inches='tight', pad_inches=0.1, dpi=dpi, facecolor=fc)
             if not return_fig:
                 plt.close(fig)
         elif not return_fig:
