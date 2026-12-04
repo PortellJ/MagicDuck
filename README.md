@@ -64,3 +64,8 @@ We will soon provide scripts for Gaia DR4.
 
 The DR3 GaiaSource-to-DuckDB ingestion script should be fully reliable, whereas the others (esp. for Epoch Photometry) may have some limitation (e.g. for the arrays of Booleans).
 You may also be interested in the CSV-to-Parquet script.
+
+
+## Python package: GaiaMagicDuck
+
+[Read its documentation here.](https://portellj.github.io/MagicDuck/)

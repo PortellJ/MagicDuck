@@ -16,5 +16,4 @@ You should please also acknowledge the use of this *"GaiaMagicDuck Python packag
 
 ## Description
 
-This package is part of the MagicDuck data analysis tool, which allows deploying a Docker-based Jupyter service, and it also provides some utility scripts mainly for the Gaia data releases.
-
+This package is part of the [MagicDuck data analysis tool](https://github.com/PortellJ/MagicDuck#readme), which allows deploying a Docker-based Jupyter service, and it also provides some utility scripts mainly for the Gaia data releases.

@@ -7,6 +7,7 @@ repo_url = "https://github.com/PortellJ/MagicDuck"
 repo_name = "PortellJ/MagicDuck"
 nav = [
   { "Home" = "index.md" },
+  { "MagicDuck tool" = "overview.md" },
   { "Quickstart" = "quickstart.md" },
   { "API reference" = "api.md" },
 ]
@@ -26,3 +27,14 @@ show_root_heading = true
 show_source = false
 show_symbol_type_heading = true
 show_symbol_type_toc = true
+
+[project.markdown_extensions.pymdownx.snippets]
+base_path = ["."]
+check_paths = true
+
+[project.markdown_extensions.pymdownx.highlight]
+[project.markdown_extensions.pymdownx.superfences]
+[project.markdown_extensions.admonition]
+[project.markdown_extensions.tables]
+[project.markdown_extensions.toc]
+permalink = true
