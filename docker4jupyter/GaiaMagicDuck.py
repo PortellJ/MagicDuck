@@ -10,7 +10,6 @@ but it also provides plotting tools to generate high-quality figures.
 Author: Jordi Portell (DAPCOM / ICCUB)
 """
 
-
 import duckdb
 import pandas as pd
 import numpy as np
@@ -28,7 +27,9 @@ from scipy.ndimage import gaussian_filter
 import re
 from matplotlib.figure import Figure
 from matplotlib.ticker import AutoMinorLocator, MultipleLocator, NullLocator
-
+from IPython.core.magic import register_cell_magic
+from IPython import get_ipython
+import shlex
 
 
 class GaiaMagicDuck:
@@ -43,30 +44,55 @@ class GaiaMagicDuck:
     It's based on a DuckDB persistent database file that must have
     been prepared beforehand.
 
-    Attributes
+    Parameters
     ----------
 
     dbfile : str, optional
         String with the DuckDB filename (and full path) to be used.
-        It can be "None", so that you can still use this package
-        e.g. on Parquet files, or attach different databases, or CSVs, etc.
-        That is, allowing you to just use plain SQL on whichever files
-        or databases you may have.
-        In that case, a NON-PERSISTENT in-memory database will be used.
+        It can be `None`, so that you can still use this package e.g.
+        on Parquet files (see [`set_main_parquet`][GaiaMagicDuck.GaiaMagicDuck.set_main_parquet]),
+        or attach different databases, or CSVs, etc.
+        That is, it allows you to just use plain SQL on whichever files
+        or databases that you may have.
+        In such `None` case, a NON-PERSISTENT in-memory database will be used.
+        You can also use this `None` option to simply use the plotting methods provided here.
 
     maintable : str, optional
-        Main DB table to be used (e.g. 'gaia_source').
-        It can also be "None" for no pre-configuration at all.
+        Main DB table to be used (e.g. `gaia_source`) for some of the
+        convenience methods provided here (e.g. [`qskymap`][GaiaMagicDuck.GaiaMagicDuck.qskymap]).
+        It can also be `None` for no pre-configuration at all.
 
     threads : int, optional
-        Number of threads to be used by DuckDB.
+        Number of threads to be used by DuckDB. With 4-8 you should probably have enough.
 
     maxram : str, optional
-        Maximum RAM (e.g. "'16GB'", beware with the quotation marks) to be used by DuckDB.
+        Maximum RAM to be used by DuckDB.
 
     tmpdir : str, optional
         Path to the temporary folder to be used by DuckDB, useful
-        for e.g. specifying a fast NVMe disk partition.
+        for e.g. specifying a fast NVMe disk partition. It can be especially important
+        in setups with limited RAM and/or when working with really huge datasets
+        (and/or when running very heavy queries, e.g. with complex joins).
+
+    Notes
+    -----
+
+    The default setting for the [`qskymap`][GaiaMagicDuck.GaiaMagicDuck.qskymap] and
+    [`plotsky`][GaiaMagicDuck.GaiaMagicDuck.plotsky] functions is to use HEALPix-based
+    coordinates (with a level-10 HEALPix resolution). Specifically, it assumes a Gaia-like
+    `source_id` column, from which it determines the sky coordinates through the level-12
+    HEALPix (determined with a 39-bits right shift of this `source_id`).
+    If you wish to use a different approach, do not forget to invoke
+    [`sethpix`][GaiaMagicDuck.GaiaMagicDuck.sethpix] or
+    [`setradec`][GaiaMagicDuck.GaiaMagicDuck.setradec] with the adequate parameters.
+
+    This class also allows to use special SQL-like cells like this:
+    ```
+    %%sql [-o output_dataframe]
+    [your SQL query including DuckDB-specific syntax]
+    ```
+    ...where, optionally, you can indicate `-o output_dataframe` to store the output
+    of the query into that dataframe.    
     """
 
     # Rotation ICRS -> Galactic (IAU/Hipparcos definition): v_gal = M @ v_icrs
@@ -81,7 +107,17 @@ class GaiaMagicDuck:
     _REDUCTIONS = ('sum', 'mean', 'max', 'min', 'median', 'mode')
     _SCALES = ('linear', 'log', 'sqrt', 'cbrt')
 
-    def __init__(self, dbfile = None, maintable = None, threads = 2, maxram = "'4GB'", tmpdir = None):
+
+    @staticmethod
+    def _quote(value):
+        """Return value as a quoted SQL string, unless it is already quoted."""
+        s = str(value)
+        if len(s) >= 2 and s[0] == s[-1] == "'":
+            return s                              # old form: "'4GB'"
+        return "'" + s.replace("'", "''") + "'"   # new form: "4GB"
+
+
+    def __init__(self, dbfile = None, maintable = None, threads = 2, maxram = "4GB", tmpdir = None):
         
         print("DuckDB version: " + duckdb.__version__)
         # Check that we've provided the necessary parameters
@@ -93,13 +129,17 @@ class GaiaMagicDuck:
             # Connect to our DB, and show its columns for reference.
             self.con = duckdb.connect(dbfile, read_only=True)
             self.maintable = maintable
+            print("Main table: " + self.maintable)
             self.con.sql("desc " + self.maintable).show(max_rows=500)
         
         self.con.sql("set threads = " + str(threads))
-        self.con.sql("set memory_limit = " + maxram)
+        
+        self.con.sql("set memory_limit = " + self._quote(maxram))
         if tmpdir is not None:
-            self.con.sql("set temp_directory = " + tmpdir)
+            self.con.sql("set temp_directory = " + self._quote(tmpdir))
         self.con.sql("PRAGMA enable_progress_bar;")
+        
+        self._register_sql_magic()
         
         # By default, define 'ra' and 'dec' for the skymap queries
         self.ra = 'ra'
@@ -118,6 +158,39 @@ class GaiaMagicDuck:
         self.skymap_option = 'healpix'
 
 
+    def _register_sql_magic(self):
+        """
+        With this function, users will be able to use normal SQL in %%sql cells.
+        """
+        ip = get_ipython()
+        if ip is None:          # not running in IPython/Jupyter
+            return
+
+        def _sql(line, cell):
+            """%%sql [-o NAME] [connection_variable]"""
+            args = shlex.split(line)
+            out = None
+            if "-o" in args:                      # -o NAME: also store the DataFrame as NAME
+                i = args.index("-o")
+                out = args[i + 1]
+                del args[i:i + 2]
+            if args:                              # explicit connection variable
+                if args[0] not in ip.user_ns:
+                    raise NameError(f"No variable called {args[0]!r}")
+                con = ip.user_ns[args[0]]
+            else:                                 # default: this object's connection
+                con = self.con
+            rel = con.sql(cell)
+            if rel is None:                       # statements with no result (CREATE, SET...)
+                return None
+            df = rel.df()
+            if out:
+                ip.user_ns[out] = df
+            return df
+
+        ip.register_magic_function(_sql, magic_kind="cell", magic_name="sql")
+
+
     def set_main_parquet(self, path):
         """
         When you have initialized this package with dbfile = None (and only in that case),
@@ -125,27 +198,37 @@ class GaiaMagicDuck:
         to a Hive-partitioned set of Parquet files).
         In this way, you'll be able to use e.g. qget() or qskymap() on that.
         It displays the columns in the file(s) found.
+        
+        To properly use Hive-partitioned Parquet files, you should indicate a path e.g. like this:
+        `"/data/**/*.parquet"`
     
+        Parameters
+        ----------
+            
         path : str
             Path and filename of your Parquet file, or
-            path and base directory name containing your Hive-partitioned Parquet files.
+            path and base directory name containing your Hive-partitioned Parquet files
         """
-        self.maintable = path
-        self.con.sql("describe select * from read_parquet(" + self.maintable + ")").show(max_rows=500)
-
-
-    def attachdb(self, dbfile, alias, maintable):
-        """
-        Attach to an additional DuckDB file identifying it with 'alias'
-        and describe the 'maintable' indicated (unless it's None).
+        self.maintable = "read_parquet(" + self._quote(path) + ")"
+        self.con.sql("describe " + self._quote(path)).show(max_rows=500)
+        self._register_sql_magic()
         
+
+    def attachdb(self, dbfile, alias, maintable = None):
+        """
+        Attach in read-only mode to an additional DuckDB file
+        identifying it with `alias`, showing the `maintable` schema when done.
+        
+        Parameters
+        ----------
+
         dbfile : str
-            Path and filename of the .duckdb to be attached
+            Path and filename of the .duckdb DB file to be attached
         
         alias : str
             Alias to be given to the newly attached DB
         
-        maintable : str
+        maintable : str, optional
             Name of the main table to be used from that DB
         """
         self.con.sql("attach '" + dbfile + "' as " + alias + "(READ_ONLY)")
@@ -153,11 +236,22 @@ class GaiaMagicDuck:
             self.con.sql("desc " + alias + "." + maintable).show(max_rows=300)
 
 
-    def attachdb_for_writing(self, dbfile, alias, maintable):
+    def attachdb_for_writing(self, dbfile, alias, maintable = None):
         """
-        Attach to an additional DuckDB file WITH WRITE PERMISSIONS,
-        identifying it with 'alias', and describe the 'maintable'
-        indicated (unless it's None).
+        Attach to an additional DuckDB file with write permissions,
+        identifying it with 'alias', and describing the 'maintable' schema.
+        
+        Parameters
+        ----------
+
+        dbfile : str
+            Path and filename of the .duckdb DB file to be attached
+        
+        alias : str
+            Alias to be given to the newly attached DB
+        
+        maintable : str, optional
+            Name of the main table to be used from that DB
         """
         self.con.sql("attach '" + dbfile + "' as " + alias)
         if maintable is not None:
@@ -166,35 +260,106 @@ class GaiaMagicDuck:
 
     def quant(self, name, frac):
         """
-        Get a string like "(round(name*frac)/frac)", allowing to "quantize"
-        some value from a query (good for e.g. histograms to look cleaner)
+        Simple helper to get a string like `(round(name * frac) / frac)`, allowing to "quantize"
+        some value from a query (good for e.g. histograms to look cleaner - and to reduce a lot
+        the values returned from a query by binning them).
+        
+        Parameters
+        ----------
+
+        name : str
+            Name of the column to be quantized
+        
+        frac : float
+            Quantization step to be applied. E.g., 10.0 to get a resolution of
+            0.1 in `name`
         """
         return "(round((" + name + ") * " + str(frac) + ") / " + str(frac) + ")"
 
 
     def quantlog(self, name, frac):
         """
-        Get a string like "(round(log(name)*frac)/frac)", so similar to
-        "quant" but already applying a log10
+        Simple helper to get a string like `(round(log(name) * frac) / frac)`, similar to
+        [`quant`][GaiaMagicDuck.GaiaMagicDuck.quant] but applying `log10` beforehand,
+        so that we quantize in the log10 scale.
+        
+        Parameters
+        ----------
+
+        name : str
+            Name of the column to be quantized
+        
+        frac : float
+            Quantization step to be applied. E.g., 10.0 to get a resolution of
+            0.1 in `log10(name)`
         """
         return "(round(log(" + name + ") * " + str(frac) + ") / " + str(frac) + ")"
 
 
     def quantlogoff(self, name, frac, off):
         """
-        Get a string like "(round(log(name+off)*frac)/frac)", so similar to
-        "quantlog" but adding an offset, in case there can be zeroes or negative values.
+        Simple helper to get a string like `(round(log(name + off) * frac) / frac)`,
+        thus similar to [`quantlog`][GaiaMagicDuck.GaiaMagicDuck.quantlog] but
+        adding an offset beforehand, in case there can be zeroes or negative values.
+        
+        Parameters
+        ----------
+
+        name : str
+            Name of the column to be quantized
+        
+        frac : float
+            Quantization step to be applied. E.g., 10.0 to get a resolution of
+            0.1 in `log10(name)`
+        
+        off : float
+            Offset to be applied to `name` before applying `log10`
         """
         return "(round(log(" + name + "+" + str(off) + ") * " + str(frac) + ") / " + str(frac) + ")"
 
 
-    def qget(self, sel, cond=None, groupby=None, extra=None, prev=None):
+    def qget(self, sel, cond = None, groupby = None, extra = None, prev = None):
         """
-        Run a 'generic' query and get the dataframe (or just show the result, for e.g. "select count").
-        Get a string like "select <sel> from <maintable> where <cond> [group by <groupby>]",
-        and relay the return (so that we can get e.g. the dataframe).
-        'extra' allows to add e.g. "sort by ..."
-        'prev' allows to prepend some string, e.g. "COPY (", to e.g. export the result to a CSV
+        Run a relatively generic query and get the dataframe (or just show the result,
+        useful for things like the usual `select count`).        
+        It creates a string like this:
+        
+        `<prev> select <sel> from <maintable> where <cond> [group by <groupby>] [extra]`
+        
+        and then it returns the dataframe obtained from DuckDB.
+        
+        It prints the exact query constructed and executed, so the user can check it.
+        
+        Parameters
+        ----------
+
+        sel : str
+            First part of the query, such as the names of the columns
+        
+        cond : str, optional
+            The condition to be passed to `where`
+        
+        groupby : str, optional
+            Column(s) to be used in `group by`, if provided
+        
+        extra : str, optional
+            Any extra string that you would like to add, e.g. `sort by ...`
+        
+        prev : str, optional
+            Any previous string that you would like to add, e.g. `"COPY ("` (and
+            then closing it with `extra = ") TO 'outputs.csv'"`)
+        
+        Examples
+        --------
+        
+        * Get good-quality Gaia sources and store their astrometry in a CSV file:
+        
+        `qget("source_id,ra,dec,pmra,pmdec,parallax", "parallax_over_error >= 3", prev = "COPY (", extra = ") TO 'poe3.csv'")`
+        
+        * Get the distribution of Gaia matched transits:
+        
+        `df = qget("count(*) as counts, matched_transits", cond = None, groupby = "matched_transits", extra = "order by matched_transits")`
+        
         """
         if (prev != None):
             query = prev + " select " + sel + " from " + self.maintable
@@ -213,12 +378,25 @@ class GaiaMagicDuck:
 
     def setradec(self, ra, dec, q):
         """
-        Set the RA and DEC strings and their quantization (if any).
+        Set the RA and DEC strings and their implicit quantization step (if any).
+        This is intended for tables having such columns, viz. quantized versions
+        of the sky coordinates (such as `qra` and `qdec`).
         After invoking this function, RA/DEC becomes the default approach
         for the skymaps.
-        ra : str (e.g. 'ra' or 'Alpha')
+        Generally, we recommend to use the HEALPix-based approach instead.
+        
+        Parameters
+        ----------
+        
+        ra : str
+            Name of the Right Ascension (or Alpha) column, such as `qra`
+        
         dec : str
-        q : 1.0 for no quantization; otherwise, something like 10.0 or 12.0
+            Name of the Declination (or Delta) column, such as `qdec`
+        
+        q : float
+            1.0 for no quantization (full-resolution in RA/DEC); otherwise,
+            e.g. 10.0 would mean that both RA and DEC are quantized in 1/10.0 steps
         """
         self.ra = ra
         self.dec = dec
@@ -229,12 +407,30 @@ class GaiaMagicDuck:
     def sethpix(self, colname, level, rshbits):
         """
         Set the HEALPix configuration for the skymap queries and plots.
+        
         After invoking this function, HEALPix becomes the default approach
-        for the skymaps.
-        colname : str (e.g. 'source_id', 'hp16', etc.)
-        level : int (the HEALPix level)
-        rshbits : int (the number of bits for the right-shift to be
-                        applied to 'colname' to reach 'level')
+        for the skymaps (see [`qskymap`][GaiaMagicDuck.GaiaMagicDuck.qskymap]
+        and [plotsky][GaiaMagicDuck.GaiaMagicDuck.plotsky])
+        
+        Parameters
+        ----------
+        
+        colname : str
+            Name of the column providing the HEALPix information, such
+            as `source_id`, `healpix29`, etc.)
+        
+        level : int
+            The HEALPix level to be used in the queries and skymaps.
+            Unless you want to create really high-resolution skymaps,
+            a level of 10 or even 9 should suffice.
+        
+        rshbits : int
+            The number of bits for the right-shift to be applied
+            to `colname` to obtain the HEALPix index of level `level`.
+            For example, in the Gaia `source_id`, you can get level-10
+            HEALPixes with `rshbits = 35`. If you would use the
+            `healpix29` from Gaia DR4 instead, you would need
+            `rshbits = 38` to reach level 10.
         """
         self.hpcol = colname
         self.hplev = level
@@ -242,12 +438,19 @@ class GaiaMagicDuck:
         self.skymap_option = 'healpix'
 
 
-    def qskymap(self, sel, cond):
+    def qskymap(self, sel, cond = None):
         """
-        Run a query to get a skymap.
-        'sel' must indicate what we want to get in each ra/dec bin: "count(*) as counts",
-        "MEDIAN(value) as medval", etc.
-        'cond' is a standard SQL condition, as in the 'qget' function.
+        Run a query to get the dataframe needed for the plotting of a skymap.
+        
+        Parameters
+        ----------
+        
+        sel : str
+            Quantity (or quantities) that we want to obtain for each skymap bin, such
+            as `count(*) as counts`, `median(bp_rp) as medcolor`, etc.
+        
+        cond : str, optional
+            Condition to be applied in the query, such as `parallax_over_error >= 3`
         """
         # RA/DEC option?
         if self.skymap_option == 'radec':
@@ -643,34 +846,63 @@ class GaiaMagicDuck:
                 medmag=None, medcol=None, mag_range=(0.0, 23.0), mag_floor=0.5,
                 col_range=(1.0, 2.0), saturation=0.6, hue_map='hsv', hue_range=(0.62, 0.0),
                 colabel='colour', facecolor=None):
-        """All-sky Hammer-Aitoff map from HEALPix (or ra/dec) data.
+        """
+        All-sky Hammer-Aitoff map from HEALPix (or RA/DEC) data.
+        It provides rich, high-quality skymaps without any noticeable aliasing effects.
+        
+        It can either show the distribution of a quantity on the sky (such as the source counts
+        or a statistic), or a "sky-realistic" coloured skymap by making use of magnitude and
+        colour information from the database (if properly queried with [`qskymap`][GaiaMagicDuck.GaiaMagicDuck.qskymap]).
+        
+        Parameters
+        ----------
 
-        radec        DataFrame with column 'hpix' (nested HEALPix index at level `hplev`) when
-                     self.skymap_option == 'healpix', otherwise columns 'qra', 'qdec' (degrees, ICRS).
-        pmap         values to plot, one per row of `radec`.
-        redfunc      'sum' | 'mean' | 'max' | 'min' | 'median' | 'mode'.  'sum' is the total per
-                     *output pixel* (like Datashader's ds.sum), so it depends on raster_width.
-        binscale     'linear' | 'log' | 'sqrt' | 'cbrt' (image and colour bar share the same norm).
-        doecliptic / doequat   map frame (default: Galactic).  rot: rotation of the central longitude (deg).
-        grid         False | True (graticule in the map frame) | 'galactic' | 'equatorial' | 'ecliptic'
-                     (graticule in another frame, e.g. an equatorial grid over a Galactic map).
-        grid_step    graticule spacing in degrees; grid_labels only for graticules in the map frame.
-        raster_width width of the raster in pixels; None = match the final figure size (recommended).
-        supersample  sub-pixel samples per axis (3 -> 9 samples per pixel).
-        cells_per_pixel  target number of HEALPix cells per output pixel (the data are degraded to
-                     roughly this resolution, never above the data level).
-        nodata_color colour for pixels inside the map without data ('none' = transparent).
-        return_fig   return (fig, ax) instead of None.
-        per_area     if True, show the quantity per unit solid angle (colour bar, cmin and cmax are then
-                     in those units).  'sum': total per area, independent of raster_width and of the
-                     level the data are degraded to (e.g. counts per deg^2).  'mean'/'median'/'max'/
-                     'min'/'mode': the per-cell value divided by the area of one *data-level* cell, which
-                     is only meaningful for extensive quantities (counts, flux), not for e.g. a mean
-                     magnitude.  Note that cells missing from the data are skipped, not counted as 0.
-        area_unit    'deg2' | 'arcmin2' | 'arcsec2' | 'sr'.
+        radec : pandas.DataFrame
+            DataFrame with column 'hpix' (nested HEALPix index at level `hplev`) when
+            self.skymap_option == 'healpix', otherwise columns 'qra', 'qdec' (degrees, ICRS).
+        pmap : str
+            Name of the values to plot, one per row of `radec`.
+        redfunc : str
+            'sum' | 'mean' | 'max' | 'min' | 'median' | 'mode'.  'sum' is the total per
+            *output pixel* (like Datashader's ds.sum), so it depends on raster_width.
+        binscale : str
+            'linear' | 'log' | 'sqrt' | 'cbrt' (image and colour bar share the same norm).
+        doecliptic / doequat : bool
+            map frame (default: Galactic).
+        rot : float
+            rotation of the central longitude (deg).
+        grid : bool
+            False | True (graticule in the map frame) | 'galactic' | 'equatorial' | 'ecliptic'
+            (graticule in another frame, e.g. an equatorial grid over a Galactic map).
+        grid_step : float
+            graticule spacing in degrees; grid_labels only for graticules in the map frame.
+        raster_width : int
+            width of the raster in pixels; None = match the final figure size (recommended).
+        supersample : int
+            sub-pixel samples per axis (3 -> 9 samples per pixel).
+        cells_per_pixel : int
+            target number of HEALPix cells per output pixel (the data are degraded to
+            roughly this resolution, never above the data level).
+        nodata_color : str
+            colour for pixels inside the map without data ('none' = transparent).
+        return_fig : matplotlib.Figure
+            return (fig, ax) instead of None.
+        per_area : bool
+            if True, show the quantity per unit solid angle (colour bar, cmin and cmax are then
+            in those units).
+            'sum': total per area, independent of raster_width and of the
+            level the data are degraded to (e.g. counts per deg^2).
+            'mean'/'median'/'max'/ 'min'/'mode': the per-cell value divided by the area of one *data-level* cell, which
+            is only meaningful for extensive quantities (counts, flux), not for e.g. a mean
+            magnitude.  Note that cells missing from the data are skipped, not counted as 0.
+        area_unit : str
+            'deg2' | 'arcmin2' | 'arcsec2' | 'sr'.
 
-        Colour ("sky-realistic") mode -- enabled by giving BOTH medmag and medcol
-        ---------------------------------------------------------------------------
+        Notes on Colour ("sky-realistic") mode
+        --------------------------------------
+
+        This is enabled by giving BOTH medmag and medcol.
+        
         pmap is then the number of sources per row (summed per pixel, as redfunc='sum'; redfunc is
         ignored), and the map is painted in HSV:
             Value      = norm(counts) x f(mag),  where norm follows binscale/cmin/cmax and f goes from 1 at
