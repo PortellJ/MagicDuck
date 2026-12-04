@@ -836,88 +836,195 @@ class GaiaMagicDuck:
                         ha='right', va='center', color=text_color, zorder=5)
 
 
-    def plotsky(self, radec, pmap, redfunc='sum', binscale='linear',
-                clabel=None, title=None, cmin=None, cmax=None, cmap='turbo',
-                tofile=None, doecliptic=False, doequat=False, rot=0, grid=False,
-                raster_width=None, fig_scale=0.75,
-                grid_step=30, grid_labels=True, grid_color='k', grid_alpha=0.35, grid_lw=0.6,
-                dpi=150, supersample=3, cells_per_pixel=4, nodata_color='none',
-                hplev=None, return_fig=False, per_area=False, area_unit='deg2',
-                medmag=None, medcol=None, mag_range=(0.0, 23.0), mag_floor=0.5,
-                col_range=(1.0, 2.0), saturation=0.6, hue_map='hsv', hue_range=(0.62, 0.0),
-                colabel='colour', facecolor=None):
+    def plotsky(self, radec, pmap, redfunc = 'sum', binscale = 'linear',
+                clabel = None, title = None, cmin = None, cmax = None, cmap = 'turbo',
+                tofile = None, doecliptic = False, doequat = False, rot = 0, grid = False,
+                grid_step = 30, grid_labels = True, grid_color = 'k', grid_alpha = 0.35, grid_lw = 0.6,
+                raster_width = None, fig_scale = 0.66,
+                dpi = 150, supersample = 3, cells_per_pixel = 4, nodata_color = 'none',
+                return_fig = False, per_area = False, area_unit = 'deg2',
+                medmag = None, medcol = None, mag_range = (15.0, 21.0), mag_floor = 0.9,
+                col_range = (0.4, 3.6), saturation = 0.9, hue_map = 'stellar', hue_range = (0.62, 0.0),
+                colabel = 'colour', facecolor = None):
         """
-        All-sky Hammer-Aitoff map from HEALPix (or RA/DEC) data.
+        All-sky Hammer-Aitoff sky plot from HEALPix (or RA/DEC) data.
         It provides rich, high-quality skymaps without any noticeable aliasing effects.
         
-        It can either show the distribution of a quantity on the sky (such as the source counts
-        or a statistic), or a "sky-realistic" coloured skymap by making use of magnitude and
-        colour information from the database (if properly queried with [`qskymap`][GaiaMagicDuck.GaiaMagicDuck.qskymap]).
+        It can either show the distribution of a quantity on the sky (such as the source
+        counts or a statistic), or a "sky-realistic" coloured skymap by making use of
+        magnitude and colour information from the database (if properly queried with
+        [`qskymap`][GaiaMagicDuck.GaiaMagicDuck.qskymap]).
         
         Parameters
         ----------
 
         radec : pandas.DataFrame
-            DataFrame with column 'hpix' (nested HEALPix index at level `hplev`) when
-            self.skymap_option == 'healpix', otherwise columns 'qra', 'qdec' (degrees, ICRS).
-        pmap : str
-            Name of the values to plot, one per row of `radec`.
-        redfunc : str
-            'sum' | 'mean' | 'max' | 'min' | 'median' | 'mode'.  'sum' is the total per
-            *output pixel* (like Datashader's ds.sum), so it depends on raster_width.
-        binscale : str
-            'linear' | 'log' | 'sqrt' | 'cbrt' (image and colour bar share the same norm).
-        doecliptic / doequat : bool
-            map frame (default: Galactic).
-        rot : float
-            rotation of the central longitude (deg).
-        grid : bool
-            False | True (graticule in the map frame) | 'galactic' | 'equatorial' | 'ecliptic'
-            (graticule in another frame, e.g. an equatorial grid over a Galactic map).
-        grid_step : float
-            graticule spacing in degrees; grid_labels only for graticules in the map frame.
-        raster_width : int
-            width of the raster in pixels; None = match the final figure size (recommended).
-        supersample : int
-            sub-pixel samples per axis (3 -> 9 samples per pixel).
-        cells_per_pixel : int
-            target number of HEALPix cells per output pixel (the data are degraded to
-            roughly this resolution, never above the data level).
-        nodata_color : str
-            colour for pixels inside the map without data ('none' = transparent).
-        return_fig : matplotlib.Figure
-            return (fig, ax) instead of None.
-        per_area : bool
-            if True, show the quantity per unit solid angle (colour bar, cmin and cmax are then
-            in those units).
-            'sum': total per area, independent of raster_width and of the
-            level the data are degraded to (e.g. counts per deg^2).
-            'mean'/'median'/'max'/ 'min'/'mode': the per-cell value divided by the area of one *data-level* cell, which
-            is only meaningful for extensive quantities (counts, flux), not for e.g. a mean
-            magnitude.  Note that cells missing from the data are skipped, not counted as 0.
-        area_unit : str
-            'deg2' | 'arcmin2' | 'arcsec2' | 'sr'.
+            DataFrame with the necessary columns; for the coordinates, `hpix` (nested HEALPix
+            index if the package is initialized by default or if
+            [`sethpix`][GaiaMagicDuck.GaiaMagicDuck.sethpix] was called) or `qra` and `qdec`
+            (ICRS equatorial coordinates in degrees if [`setradec`][GaiaMagicDuck.GaiaMagicDuck.setradec]
+            was called); besides, this dataframe must also have the quantities of `pmap` and, if applicable,
+            `medmag` and `medcol`.
+        
+        pmap : pandas.DataFrame
+            Values for each of the sky bins (e.g., counts, statistic or whatever)
+        
+        redfunc : str, optional
+            Reduce function to be used when determining the bins aggregations from the `pmap` values;
+            it can be 'sum', 'mean', 'max', 'min', 'median' or 'mode'. Note that 'sum' is the total
+            per output pixel, so it depends on `raster_width`.
+        
+        binscale : str, optional
+            Scale to be used in the Z (colour) axis: 'linear', 'log', 'sqrt' or 'cbrt'. If using
+            the "colour mode" (see Notes), image (density/statistic) and colour bars share this same norm.
+        
+        clabel : str, optional
+            Colour bar label (for the main Z-axis bar)
+        
+        title : str, optional
+            Title of the plot
+        
+        cmin : float, optional
+            Minimum value to be used in the main colour bar
+        
+        cmax : float, optional
+            Maximum value to be used in the main colour bar
+        
+        cmap : str, optional
+            Colour map to be used in the main colour bar.
 
+        tofile : str, optional
+            Filename where the skyplot will be saved in PNG format
+
+        doecliptic : bool, optional
+            If true, the map frame will be Ecliptic (default: Galactic);
+            it cannot be true at the same time than `doequat`
+        
+        doequat : bool, optional
+            If true, the map frame will be Equatorial (default: Galactic)
+            it cannot be true at the same time than `doeclip`
+        
+        rot : float, optional
+            rotation of the central longitude (in degrees), allowing to e.g. center
+            the skymap in the Galactic anticenter (with `rot`=180) instead of the Galactic center
+        
+        grid : str, optional
+            If True, it shows the graticule in the map frame; we can also force a different
+            graticule to the coordinates shown by indicating 'galactic', 'equatorial' or 'ecliptic'
+            (e.g. an equatorial grid over a Galactic map)
+        
+        grid_step : float, optional
+            Graticule spacing in degrees
+    
+        grid_labels : bool, optional
+            Show the grid labels (only for graticules in the map frame)
+        
+        grid_color : str, optional
+            Colour of the grid
+        
+        grid_alpha : float, optional
+            Transparency of the grid
+        
+        grid_lw : float, optional
+            Line width for the grid
+        
+        raster_width : int, optional
+            Width of the raster in pixels; None = match the final figure size (recommended)
+        
+        fig_scale : float, optional
+            Scaling of the figure; with 1.0 you already get a quite large plot
+        
+        dpi : int, optional
+            Resolution of the figure
+        
+        supersample : int, optional
+            Sub-pixel samples per axis (e.g., 3 means 9 samples per pixel)
+        
+        cells_per_pixel : int, optional
+            Target number of HEALPix cells per output pixel (the data are degraded to
+            roughly this resolution, never above the data level)
+        
+        nodata_color : str, optional
+            Colour for pixels inside the map without data ('none' = transparent)
+        
+        return_fig : bool, optional
+            If True, do not close the figure when done and return (fig, ax)
+        
+        per_area : bool, optional
+            if True, show the quantity per unit of solid angle (colour bar, cmin and cmax
+            are then in those units); in that case, the `redfunc` will provide e.g. the counts
+            per area (e.g. stars per deg2 instead of per pixel), or the median per area, etc.
+            Note: for 'mean'/'median'/'max'/ 'min'/'mode', the per-cell value is divided by the
+            area of one data-level cell, which  is only meaningful for extensive quantities (counts,
+            flux), not for e.g. a mean magnitude. Note that cells missing from the data are skipped,
+            not counted as 0.
+        
+        area_unit : str, optional
+            Area unit to be used when `per_area` is True: 'deg2', 'arcmin2', 'arcsec2' or 'sr'.
+        
+        medmag : pandas.DataFrame, optional
+            Magnitude values for each of the sky bins (e.g. mean or median per bin);
+            together with `medcol`, it activates the "sky-realistic" mode.
+        
+        medcol : pandas.DataFrame, optional
+            Colour values for each of the sky bins (e.g. mean or median per bin);
+            together with `medmag`, it activates the "sky-realistic" mode.
+        
+        mag_range : tuple of float, optional
+            A pair of values (e.g. "(5.0,21.0)") indicating the expected magnitude range throughout
+            the sky bins. It will be used for the determination of the brightness of the pixels.
+        
+        mag_floor : flt, optional
+            Scaling to be applied in the brightness of the bins with the faintest magnitude (as
+            indicated in the first element of `mag_range`). For example, 0.8 will mean just
+            fading it to 80% if the bin has very faint magnitudes.
+        
+        col_range : tuple of float, optional
+            A pair of values indicating the expected colour range throughout the sky bins. It will
+            be used for the hue determination of the pixels.
+        
+        saturation : float, optional
+            Saturation to be used in all pixels of the skyplot. It will not depend on the data - it
+            will be fixed to this value. A saturation close to 1 will mean vivid colours, and close
+            to 0 will mean mostly grey-ish colours.
+        
+        hue_map : str, optional
+            By default, we use a 'stellar' hue map to make it sky-realistic (e.g. avoiding green),
+            but you can also use the standard 'hsv' if you wish.
+        
+        hue_range : tuple of float, optional
+            Range of the hue map values to be used (for the colour range indicated in `col_range`).
+        
+        colabel : str, optional
+            Label for the secondary colour bar (corresponding to these colours).
+        
+        facecolor : str, optional
+            Background of the figure; 'black' in colour mode, 'white' otherwise. The text, colour
+            bars and graticule are updated accordingly.
+        
+        
         Notes on Colour ("sky-realistic") mode
         --------------------------------------
 
-        This is enabled by giving BOTH medmag and medcol.
+        This is enabled by giving both `medmag` and `medcol`.
+        In this case, `pmap` is then the number of sources per sky bin - e.g. a HEALPixel
+        (summed per pixel, as if `redfunc='sum'` would be provided; any other `redfunc`
+        value will be ignored), and the map is painted in HSV:
         
-        pmap is then the number of sources per row (summed per pixel, as redfunc='sum'; redfunc is
-        ignored), and the map is painted in HSV:
-            Value      = norm(counts) x f(mag),  where norm follows binscale/cmin/cmax and f goes from 1 at
-                         mag_range[0] down to `mag_floor` at mag_range[1] (e.g. 0.5 = at most halve the value).
-            Saturation = `saturation` (fixed; grey where a cell has no colour).
-            Hue        = the colour, mapped from col_range (blue end .. red end) onto hue_range (hue_map='hsv',
-                         HSV hues in 0..1, 0.62 = blue, 0 = red; linear in HSV, so it passes through green),
-                         or onto a blue-white-yellow-orange-red ramp (hue_map='stellar', no green).
-        medmag, medcol  one value per row of `radec` (e.g. the median G magnitude and the median pseudocolour of
-                         the sources in that HEALPix cell).  When several cells fall in one output pixel they are
-                         combined weighted by their counts.  NaN = unknown (magnitude: no dimming; colour: grey).
-        mag_range, mag_floor, col_range, saturation, hue_map, hue_range   see above.
-        colabel      label of the second (hue) colour bar; clabel labels the counts (brightness) bar.
-        facecolor    figure background; default 'black' in colour mode and 'white' otherwise (text, colour bars and
-                     the graticule adapt to a dark background).
+            Value      = norm(counts) x f(mag), where norm follows binscale/cmin/cmax and f goes
+                         from 1 at mag_range[0] down to `mag_floor` at mag_range[1]
+        
+            Saturation = `saturation` (fixed; grey where a cell has no colour)
+        
+            Hue        = the colour, mapped from col_range (blue end .. red end) onto hue_range
+                         (if hue_map='hsv', HSV hues in 0..1, 0.62 = blue, 0 = red; linear in HSV,
+                         so it passes through green), or onto a blue-white-yellow-orange-red ramp
+                         (if hue_map='stellar', no green).
+        
+        `medmag` and `medcol` must provide one value per sky bin of `radec` (e.g., the median G
+        magnitude and the median BP-RP colour of the sources in that HEALPix cell). When several
+        cells fall in one output pixel they are combined weighted by their counts.
+        With NaN values, the brightness will not be dimmed and the colour will be grey.
         """
         if redfunc not in self._REDUCTIONS:
             raise ValueError(f"redfunc must be one of {self._REDUCTIONS}")
@@ -966,7 +1073,7 @@ class GaiaMagicDuck:
 
         values = np.asarray(pmap, dtype=float).ravel()
         if self.skymap_option == 'healpix':
-            lev_data = self.hplev if hplev is None else hplev
+            lev_data = self.hplev
             hpix = np.asarray(radec['hpix'], dtype=np.int64).ravel()
             lev = min(lev_data, lev_target)
             shift = 2 * (lev_data - lev)
