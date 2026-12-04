@@ -1,5 +1,7 @@
 # GaiaMagicDuck
 
+![MagicDuck logo](logo/logo_highres.png){width="250"}
+
 Python package providing some tools to streamline queries to DuckDB, and especially, to help in creating nice plots including skymaps.
 
 It is mainly aimed at ESA's Gaia space astrometry mission, but it can also be applied to other use cases.

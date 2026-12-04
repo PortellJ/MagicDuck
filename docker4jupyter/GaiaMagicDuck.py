@@ -1240,13 +1240,13 @@ class GaiaMagicDuck:
         """
         # Construct query for the density plot
         if (logx):
-            query = self.quantlogoff(x, xres, offx) + " as " + xname + ", "
+            query = self.quantlogoff(x, 1.0/xres, offx) + " as " + xname + ", "
         else:
-            query = self.quant(x, xres) + " as " + xname + ", "
+            query = self.quant(x, 1.0/xres) + " as " + xname + ", "
         if (logy):
-            query += self.quantlogoff(y, yres, offy) + " as " + yname + ", "
+            query += self.quantlogoff(y, 1.0/yres, offy) + " as " + yname + ", "
         else:
-            query += self.quant(y, yres) + " as " + yname + ", "
+            query += self.quant(y, 1.0/yres) + " as " + yname + ", "
         query += z
         # Run query
         denmap = self.qget(query, cond, groupby = xname + "," + yname).df()

@@ -38,3 +38,5 @@ check_paths = true
 [project.markdown_extensions.tables]
 [project.markdown_extensions.toc]
 permalink = true
+
+[project.markdown_extensions.attr_list]
