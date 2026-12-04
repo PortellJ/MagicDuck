@@ -1,0 +1,28 @@
+[project]
+site_name = "GaiaMagicDuck"
+site_description = "Data analysis tool based on DuckDB, allowing to query huge data tables such as Gaia and generate high-quality plots from it"
+site_author = "Jordi Portell"
+site_url = "https://portellj.github.io/MagicDuck/"
+repo_url = "https://github.com/PortellJ/MagicDuck"
+repo_name = "PortellJ/MagicDuck"
+nav = [
+  { "Home" = "index.md" },
+  { "Quickstart" = "quickstart.md" },
+  { "API reference" = "api.md" },
+]
+
+[project.theme]
+features = ["content.code.copy"]
+
+[project.plugins.mkdocstrings.handlers.python]
+paths = ["docker4jupyter"]
+inventories = ["https://docs.python.org/3/objects.inv"]
+
+[project.plugins.mkdocstrings.handlers.python.options]
+docstring_style = "numpy"
+relative_crossrefs = true
+members_order = "source"
+show_root_heading = true
+show_source = false
+show_symbol_type_heading = true
+show_symbol_type_toc = true

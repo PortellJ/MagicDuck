@@ -196,7 +196,7 @@ class GaiaMagicDuck:
         When you have initialized this package with dbfile = None (and only in that case),
         you can invoke this to set the 'main table' to some given Parquet file (or
         to a Hive-partitioned set of Parquet files).
-        In this way, you'll be able to use e.g. qget() or qskymap() on that.
+        In this way, you'll be able to use e.g. `qget()` or `qskymap()` on that.
         It displays the columns in the file(s) found.
         
         To properly use Hive-partitioned Parquet files, you should indicate a path e.g. like this:
@@ -1189,14 +1189,56 @@ class GaiaMagicDuck:
             return fig, ax
 
 
-    def qdenmed(self, x, xres, xname, y, yres, yname, cond, logx=False, logy=False, offx=0.0, offy=0.0):
+    def qdens(self, x, xres, xname, y, yres, yname, z, cond = None,
+              logx = False, logy = False, offx = 0.0, offy = 0.0):
         """
-        Run a query (actually 2 queries) to get a density plot plus a running median.
-        'cond' is a standard SQL condition, as in the 'query' function.
-        It returns the density plot dataframe and the running-median dataframe, in this order.
-        DEPRECATED: Much better to just run a normal "group by" and then call plotdens()
+        Run a query to get a density plot, allowing to plot it with
+        [`plotdens`][GaiaMagicDuck.GaiaMagicDuck.plotdens] afterwards.
+        It returns the density plot dataframe.
+
+        Parameters
+        ----------
+        
+        x : str
+            Column name for the X (horizontal) axis
+        
+        xres : float
+            Resolution (quantization step) to be used for `x`
+        
+        xname : str
+            Name (or alias) to be used for the quantized `x` data
+        
+        y : str
+            Column name for the Y (vertical) axis
+        
+        yres : float
+            Resolution (quantization step) to be used for `y`
+        
+        yname : str
+            Name (or alias) to be used for the quantized `y` data
+        
+        z : str
+            Quantity to be obtained for the x,y lattice, such as
+            `"count(*) as counts"`, `"median(bp_rp) as medcol"`, etc.
+        
+        cond : str, optional
+            Condition for the "where" in the query
+        
+        logx : bool, optional
+            Apply log10 to `x`
+        
+        logy : bool, optional
+            Apply log10 to `y`
+        
+        offx : float, optional
+            Offset to be applied to `x` before applying log10
+            (when `logx` = True)
+        
+        offy : float, optional
+            Offset to be applied to `y` before applying log10
+            (when `logy` = True)
         """
-        # Construct first query (density plot)
+        # Construct query for the density plot
         if (logx):
             query = self.quantlogoff(x, xres, offx) + " as " + xname + ", "
         else:
@@ -1205,48 +1247,10 @@ class GaiaMagicDuck:
             query += self.quantlogoff(y, yres, offy) + " as " + yname + ", "
         else:
             query += self.quant(y, yres) + " as " + yname + ", "
-        query += "count(*) as counts"
-        # Run first query
+        query += z
+        # Run query
         denmap = self.qget(query, cond, groupby = xname + "," + yname).df()
-        # Construct second query (running median)
-        if (logx):
-            query = self.quantlogoff(x, xres, offx) + " as " + xname + ", "
-        else:
-            query = self.quant(x, xres) + " as " + xname + ", "
-        if (logy):
-            query += "MEDIAN(" + self.quantlogoff(y, yres, offy) + ") as " + yname + ", "
-        else:
-            query += "MEDIAN(" + self.quant(y, yres) + ") as " + yname + " "
-        # Run second query
-        medmap = self.qget(query, cond, groupby = xname, extra = "order by " + xname).df()
-        return denmap, medmap
-
-
-    def plotdenmed(self, denmap, medmap, xname, yname, title, xlabel, ylabel,
-                   xrange=None, yrange=None, xstep=None, ystep=None, cmap='turbo'):
-        """
-        Plot a density map plus its running median.
-        DEPRECATED: Much better to just run a normal "group by" and then call plotdens()
-        """
-        plt.figure(figsize=(12, 8))
-        h = plt.hexbin(denmap[xname],denmap[yname],C=denmap['counts'], gridsize=400, cmap=cmap,\
-                       reduce_C_function=np.sum, bins="log", antialiased=False)
-        cbar = plt.colorbar(h, orientation="vertical", fraction=0.04, pad=0.04)
-        cbar.set_label("Counts")
-        plt.plot(medmap[xname],medmap[yname],'indigo',linewidth=2)
-        if xrange!=None:
-            plt.xlim(xrange[0], xrange[1])
-            if xstep!=None:
-                plt.xticks(np.arange(xrange[0], xrange[1], xstep))
-        if yrange!=None:
-            plt.ylim(yrange[0], yrange[1])
-            if ystep!=None:
-                plt.yticks(np.arange(yrange[0], yrange[1], ystep))
-        plt.title(title)
-        plt.xlabel(xlabel)
-        plt.ylabel(ylabel)
-        plt.grid(True)
-
+        return denmap
 
 
     _DENS_REDUCE_ALIASES = {
@@ -1786,80 +1790,218 @@ class GaiaMagicDuck:
             ax.grid(True, which='minor', **mk)
 
 
-    def plotdens(self, df, x='gmag', y='plx', weight='counts', xstep=None, ystep=None,
-                 xlim=None, ylim=None, bins=None, binsize=None, norm='log', mincnt=3,
-                 cmap='turbo', smooth=0.0, density=False, vmin=None, vmax=None,
-                 figsize=(12, 8), dpi=100, xlabel=None, ylabel=None, clabel=None, title=None,
-                 invert_x=False, invert_y=False, colorbar=True, ax=None, tofile=None,
-                 facecolor='white',
-                 reduce='sum', cell_weight=None, xlog10=False, ylog10=False,
-                 grid=False, grid_kw=None, log_labels='sci',
-                 profile=None, profile_axis='x', profile_bins=100, profile_mincnt=10,
-                 profile_weight=None, profile_color='magenta', profile_lw=2.0,
-                 profile_kw=None, profile_legend=None, return_profile=False,
-                 xtick_step=None, ytick_step=None, xminor=None, yminor=None):
-        """Density plot of a DuckDB-style lattice histogram (columns x, y, weight).
+    def plotdens(self, df, x, y, weight, xstep = None, ystep = None,
+                 xlim = None, ylim = None, bins = None, binsize = None, norm = 'log', mincnt = 3,
+                 cmap = 'turbo', smooth = 0.0, density = False, vmin = None, vmax = None,
+                 figsize = (12, 8), dpi = 100, xlabel = None, ylabel = None, clabel = None, title = None,
+                 invert_x = False, invert_y = False, colorbar = True, ax = None, tofile = None,
+                 facecolor='white', reduce = 'sum', cell_weight = None, xlog10 = False, ylog10 = False,
+                 grid = False, grid_kw = None, log_labels = 'sci',
+                 xtick_step = None, ytick_step = None, xminor = None, yminor = None,
+                 profile = None, profile_axis = 'x', profile_bins = 100, profile_mincnt = 10,
+                 profile_weight = None, profile_color = 'magenta', profile_lw = 1.0,
+                 profile_kw = None, profile_legend = None, return_profile = False):
+        """
+        Density plot of a DuckDB-style lattice histogram (columns x, y, weight),
+        such as the output of [`qdens`][GaiaMagicDuck.GaiaMagicDuck.qdens].
+        
+        It also allows to overlay lines with percentiles of the data, either along the
+        horizontal or vertical axis.
 
-        weight       column with the value of each cell (counts for reduce='sum').
-        reduce       'sum' (default) | 'mean' | 'median' | 'min' | 'max' | 'std' | 'qNN' (e.g.
-                     'q90'), or the numpy functions np.sum, np.mean, ...  See _densarray.
-        cell_weight  column with per-cell weights (e.g. the number of sources) used by mean / std /
-                     median / qNN.  None = every occupied cell counts equally (like hexbin).
-        xlog10,      the column holds log10(value): the axis is shown in the original values with
-        ylog10       logarithmic ticks.  xlim / ylim are then given in original values, but xstep /
-                     ystep / binsize are in log10 units (dex), because the bins are uniform in
-                     log10.  Extra artists added to `ax` must use log10 coordinates.
-        log_labels   'sci' (10^k, 2x10^k ...) or 'plain' (0.1, 1, 10, 100 ...) tick labels.
-        xtick_step,  tick spacing: one major tick every N (at multiples of N), in plotted units.
-        ytick_step   On log10 axes N is in dex, i.e. "one tick every 10^N": 1 = every decade
-                     (10^0, 10^1, ...), 2 = every two decades (10^0, 10^2, ...), 0.5 = 1, 3.16, 10,
-                     31.6 ...  None = matplotlib's automatic ticks.
-        xminor,      minor ticks: None = automatic, False = none, or an integer n >= 2 = n equal
-        yminor       subdivisions of each major interval (on log10 axes the subdivisions are
-                     equal in log10; an integer without *tick_step implies one major tick per
-                     decade).  Automatic minors on log10 axes: 2..9 x 10^k for a step of 1, one per
-                     decade for an integer step > 1, none for a step < 1.  With grid='both' the
-                     minor ticks also get grid lines.
-        grid         False | True (major grid lines) | 'both' (major + minor grid lines).
-        grid_kw      dict of matplotlib line properties for the grid (colour, alpha, linewidth, ...).
-        norm         'log' | 'linear' | 'sqrt' | 'cbrt'.
-        mincnt       bins with fewer summed counts (reduce='sum') or fewer sources / occupied cells
-                     (other reductions; see cell_weight) are left blank.  Always counted before
-                     any `density` normalisation.
-        bins         (nx, ny); default: about 80 % of the figure's pixel size, i.e. ~1 bin per
-                     screen pixel.
-        binsize      (dx, dy) in data (log10 if xlog10) units, alternative to `bins`.
-        smooth       Gaussian sigma in output bins (0 = none).
-        density      reduce='sum' only: counts per unit x per unit y (per dex on log10 axes).
+        Parameters
+        ----------
+        
+        df : Pandas.dataframe
+            Dataframe with the several columns (x,y,z) to be used for the plot
+        
+        x : str
+            Name (in `df`) of the data for the X axis
 
-        profile      overlay percentile line(s): for each bin along X, the percentiles of the
-                     distribution of Y over all Y values.  None/False = off; True = the median;
-                     or a list such as [50, 0.99, 0.01]: a value <= 1 is a fraction (0.99, 0.01;
-                     1 = the maximum), a value > 1 is a percentage (50, 99), and '1%', 'p1', 'q99'
-                     or 'median' are also understood.  [50, 0.99, 0.01] = 50th, 99th, 1st percentile.
-        profile_axis 'x' (default): bins along X, percentiles of Y.  'y': bins along Y, percentiles
-                     of X.
-        profile_bins number of bins along the binned axis (default 100).
-        profile_mincnt  bins with fewer sources than this leave a gap in the line (default 10;
-                     use larger values for extreme percentiles).
-        profile_weight  column with the number of sources of each cell.  Default: `weight` when
-                     reduce='sum' (the counts), otherwise `cell_weight`.
-        profile_color, profile_lw   colour (default magenta) and width of the median line; the
-                     other percentiles are drawn dashed and 20 % thinner.
-        profile_kw   dict of matplotlib Line2D properties applied to all profile lines (it wins
-                     over the defaults, e.g. dict(alpha=.8, linestyle='-.')).
-        profile_legend  True / False; default: shown when there is more than one line.
-        return_profile  also return the profile as a dict of arrays (see below).
+        y : str
+            Name (in `df`) of the data for the Y axis
+        
+        weight : str
+            Name (in `df`) of the data for the Z or weight axis
+        
+        xstep : float, optional
+            Data step (or resolution) to be used for the X axis
 
-        The profile is computed with the same area-weighted model as the image (see
-        _densprofile), over the whole data range of the other coordinate, and drawn in plotted
-        coordinates (so also correct on log10 axes: the percentile of log10(y) is log10 of the
-        percentile of y).
+        ystep : float, optional
+            Data step (or resolution) to be used for the Y axis
+        
+        xlim : tuple of float, optional
+            Range (min,max) for the X axis
+        
+        ylim : tuple of float, optional
+            Range (min,max) for the Y axis
+        
+        bins : tuple of float, optional
+            With (nx, ny) you can indicate the number of bins in each axis. Default is
+            about 80 % of the figure's pixel size, i.e. ~1 bin per screen pixel.
+        
+        binsize : tuple of float, optional
+            (dx, dy) in data units (or as log10 if indicated with `xlog10` or `ylog10`),
+            as alternative to `bins`.
+        
+        norm : str, optional
+            'log', 'linear', 'sqrt', 'cbrt' for the Z (colour) axis.
+        
+        mincnt : int, optional
+            bins with fewer summed counts (reduce='sum') or fewer sources / occupied cells
+            (other reductions, see cell_weight) are left blank. Always counted before
+            any `density` normalisation.
+        
+        cmap : str, optional
+            Colour map to be used
+        
+        smooth : float, optional
+            Gaussian sigma in output bins (0 = none)
+        
+        density : bool, optional
+            For `reduce='sum'` only: counts per unit `x` per unit `y` (per dex on log10 axes)
+        
+        vmin : float, optional
+            Minimum value for the Z axis
+        
+        vmax : float, optional
+            Maximum value for the Z axis
+        
+        figsize : tuple of int, optional
+            Figure size
+        
+        dpi : int, optional
+            Resolution of the figure
+        
+        xlabel : str, optional
+            Label for the horizontal axis
+    
+        ylabel : str, optional
+            Label for the vertical axis
+        
+        clabel : str, optional
+            Label for the colour bar
+        
+        title : str, optional
+            Title for the plot
+        
+        invert_x : bool, optional
+            Invert (mirror) the X axis
+        
+        invert_y : bool, optional
+            Invert (mirror) the Y axis
+        
+        colorbar : bool, optional
+            Show the color bar
+    
+        ax : Matplotlib.axes
+            It allows creating this plot as part of another figure
+    
+        tofile : str, optional
+            It allows storing the plot to a PNG file
+    
+        facecolor : str, optional
+            Background color
+    
+        reduce : str, optional
+            Function to be applied when binning the data for the plot rendering.
+            It can be 'sum' (default), 'mean', 'median', 'min', 'max', 'std',
+            'qNN' (e.g. 'q90'), or the numpy functions np.sum, np.mean, etc.
+        
+        cell_weight : Pandas.dataframe
+            Data column with per-cell weights (e.g. the number of sources) used
+            by mean / std / median / qNN. None = every occupied cell counts equally
+            (like hexbin).
+        
+        xlog10 : bool, optional
+            Set this to True to indicate that `x` actually contains log10 (not linear) values.
+            With this, the axis is shown with the original values (not their logarithm, as
+            returned by the query), and the ticks are shown in a logarithmic fashion
+        
+        ylog10 : bool, optional
+            Same as `xlog10` but for `y`
+        
+        grid : str, optional
+            It can be False (no grid), True (just major grid lines), or 'both'
+            (major + minor grid lines)
+        
+        grid_kw : Matplotlib.dict, optional
+            dict of matplotlib line properties for the grid (colour, alpha, linewidth, ...)
+        
+        log_labels : str, optional
+            When using log scales, set to 'sci' (10^k, 2x10^k ...) or to 'plain'
+            (0.1, 1, 10, 100 ...) for the tick labels.
+        
+        xtick_step : float, optional
+            Place one major tick every this N value (at multiples of this), in plotted units.
+            On log10 axes, N is in dex, i.e. "one tick every 10^N"; with this, 1 = every decade
+            (10^0, 10^1, ...), 2 = every two decades (10^0, 10^2, ...), 0.5 = 1, 3.16, 10,
+            31.6 ...  or None = matplotlib's automatic ticks
+        
+        ytick_step : float, optional
+            See `xtick_step`
+    
+        xminor : int, optional
+            Minor ticks: None = automatic, False = none, or an integer n >= 2 meaning "n" equal
+            subdivisions of each major interval (on log10 axes the subdivisions are equal in
+            log10; an integer without *tick_step implies one major tick per decade).
+            Automatic minors on log10 axes: 2..9 x 10^k for a step of 1, one per decade for
+            an integer step > 1, none for a step < 1. With grid='both' the minor ticks also
+            get grid lines.
+        
+        yminor : int, optional
+            See `xminor`
+        
+        profile : list of float
+            Overlay percentile line(s): for each bin along X, the percentiles of the
+            distribution of Y over all Y values. None/False = off; True = the median;
+            or a list such as [50, 0.99, 0.01]: a value <= 1 is a fraction (0.99, 0.01;
+            1 = the maximum), a value > 1 is a percentage (50, 99), and '1%', 'p1', 'q99'
+            or 'median' are also understood. [50, 0.99, 0.01] = 50th, 99th, 1st percentile.
+        
+        profile_axis : str, optional
+            'x' (default) bins values along X with percentiles of Y.
+            With 'y', it bins along Y with percentiles of X.
+        
+        profile_bins : int, optional
+            Number of bins along the binned axis (default 100).
+        
+        profile_mincnt : int, optional
+            Bins with fewer sources than this leave a gap in the line
+            (default 10; use larger values for extreme percentiles).
 
-        Returns (fig, ax, H, extent); extent is in plotted coordinates (log10 on log10 axes).
-        With return_profile=True a fifth item is appended: {<binned column>: bin centres,
-        'n': sources per bin, '<other column>_p50': ..., '<other column>_p1': ..., ...}
-        (values in plotted coordinates, i.e. log10 on log10 axes; NaN in the gaps).
+        profile_weight : float, optional
+            column with the number of sources of each cell.  Default: `weight` when
+            reduce='sum' (the counts), otherwise `cell_weight`.
+        
+        profile_color : str, optional
+            Colour of the profile line(s); median is solid, others are dashed
+        
+        profile_lw : float, optional
+            Width of the profile line(s); other lines than median are 20 % thinner
+        
+        profile_kw : Matplotlib.dict, optional
+            Dict of matplotlib Line2D properties applied to all profile lines (it wins
+            over the defaults, e.g. dict(alpha=.8, linestyle='-.')).
+        
+        profile_legend : bool, optional
+            Default: shown when there is more than one line
+        
+        return_profile : bool, optional
+            Also return the profile as a dict of arrays (see below)
+        
+        Notes
+        -----
+
+        The profile is computed with the same area-weighted model as the image,
+        over the whole data range of the other coordinate, and drawn in plotted
+        coordinates (so also correct on log10 axes: the percentile of log10(y)
+        is log10 of the percentile of y).
+
+        The method returns (fig, ax, H, extent); extent is in plotted coordinates
+        (log10 on log10 axes). With return_profile=True, a fifth item is appended:
+        {<binned column>: bin centres, 'n': sources per bin, '<other column>_p50':
+        ..., '<other column>_p1': ..., ...} (values in plotted coordinates,
+        i.e. log10 on log10 axes; NaN in the gaps).
         """
         xts = self._dens_check_step(xtick_step, 'xtick_step')       # fail early on bad tick settings
         yts = self._dens_check_step(ytick_step, 'ytick_step')
