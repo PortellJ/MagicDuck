@@ -3,7 +3,7 @@ cd "$(dirname "$0")" || exit 1
 
 docker stop jupyterhub-container 2>/dev/null
 docker rm jupyterhub-container 2>/dev/null
-docker build --network=host -t jupyterhub:0.2 . || exit 1
+docker build --network=host -t jupyterhub:1.0 . || exit 1
 
 # Below you should configure the max CPU cores,
 # max RAM (swap should take the same value),
@@ -21,4 +21,4 @@ docker run \
    -v "$(pwd)/persistent/var":/var/lib/jupyterhub \
    -v /data/Gaia/dr3/:/data/:ro \
    -p 8000:8000 \
-   jupyterhub:0.2
+   jupyterhub:1.0

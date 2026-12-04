@@ -4,7 +4,7 @@
 FROM python:3.14-slim
 
 # Image information
-LABEL version="0.2"
+LABEL version="1.0"
 LABEL description="Gaia MagickDuck JupyterHub"
 
 # Install required system packages
